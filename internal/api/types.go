@@ -1,0 +1,189 @@
+// Package api defines the OpenAI-compatible wire format the gateway speaks.
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// ChatRequest is the part of an OpenAI Chat Completions request the gateway
+// understands. Raw keeps the original body so OpenAI-compatible providers
+// receive every field (tools, response_format, ...) untouched.
+type ChatRequest struct {
+	Model               string    `json:"model"`
+	Messages            []Message `json:"messages"`
+	Stream              bool      `json:"stream,omitempty"`
+	Temperature         *float64  `json:"temperature,omitempty"`
+	TopP                *float64  `json:"top_p,omitempty"`
+	MaxTokens           *int      `json:"max_tokens,omitempty"`
+	MaxCompletionTokens *int      `json:"max_completion_tokens,omitempty"`
+	Stop                Stop      `json:"stop,omitempty"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// ParseChatRequest decodes and validates a request body.
+func ParseChatRequest(body []byte) (*ChatRequest, error) {
+	var r ChatRequest
+	if err := json.Unmarshal(body, &r); err != nil {
+		return nil, fmt.Errorf("invalid JSON body: %w", err)
+	}
+	if r.Model == "" {
+		return nil, errors.New(`field "model" is required`)
+	}
+	if len(r.Messages) == 0 {
+		return nil, errors.New(`field "messages" must not be empty`)
+	}
+	r.Raw = body
+	return &r, nil
+}
+
+// RawWithModel returns the original request body with "model" replaced.
+func (r *ChatRequest) RawWithModel(model string) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(r.Raw, &fields); err != nil {
+		return nil, fmt.Errorf("re-encode request: %w", err)
+	}
+	m, err := json.Marshal(model)
+	if err != nil {
+		return nil, err
+	}
+	fields["model"] = m
+	return json.Marshal(fields)
+}
+
+// Stop accepts both "stop": "x" and "stop": ["x", "y"].
+type Stop []string
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (s *Stop) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		*s = nil
+		return nil
+	}
+	var one string
+	if err := json.Unmarshal(b, &one); err == nil {
+		*s = Stop{one}
+		return nil
+	}
+	var many []string
+	if err := json.Unmarshal(b, &many); err != nil {
+		return errors.New(`"stop" must be a string or an array of strings`)
+	}
+	*s = many
+	return nil
+}
+
+// Message is one chat message. Content is kept raw because OpenAI allows
+// either a string or an array of typed parts.
+type Message struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content,omitempty"`
+	Name    string          `json:"name,omitempty"`
+}
+
+// Text returns the content as plain text. Only "text" parts are supported.
+func (m Message) Text() (string, error) {
+	if len(m.Content) == 0 || string(m.Content) == "null" {
+		return "", nil
+	}
+	var s string
+	if err := json.Unmarshal(m.Content, &s); err == nil {
+		return s, nil
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(m.Content, &parts); err != nil {
+		return "", errors.New("content must be a string or an array of parts")
+	}
+	var sb strings.Builder
+	for _, p := range parts {
+		if p.Type != "text" {
+			return "", fmt.Errorf("content part type %q is not supported", p.Type)
+		}
+		sb.WriteString(p.Text)
+	}
+	return sb.String(), nil
+}
+
+// ChatResponse is a non-streaming completion.
+type ChatResponse struct {
+	ID      string   `json:"id"`
+	Object  string   `json:"object"`
+	Created int64    `json:"created"`
+	Model   string   `json:"model"`
+	Choices []Choice `json:"choices"`
+	Usage   *Usage   `json:"usage,omitempty"`
+}
+
+// Choice is one completion alternative.
+type Choice struct {
+	Index        int             `json:"index"`
+	Message      ResponseMessage `json:"message"`
+	FinishReason string          `json:"finish_reason"`
+}
+
+// ResponseMessage is the assistant message in a completion.
+type ResponseMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// Usage reports token counts.
+type Usage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+// ChatChunk is one event of a streaming completion.
+type ChatChunk struct {
+	ID      string        `json:"id"`
+	Object  string        `json:"object"`
+	Created int64         `json:"created"`
+	Model   string        `json:"model"`
+	Choices []ChunkChoice `json:"choices"`
+	Usage   *Usage        `json:"usage,omitempty"`
+}
+
+// ChunkChoice is the per-choice part of a chunk.
+type ChunkChoice struct {
+	Index        int     `json:"index"`
+	Delta        Delta   `json:"delta"`
+	FinishReason *string `json:"finish_reason"`
+}
+
+// Delta is the incremental content of a chunk.
+type Delta struct {
+	Role    string `json:"role,omitempty"`
+	Content string `json:"content,omitempty"`
+}
+
+// ErrorResponse is the OpenAI error envelope.
+type ErrorResponse struct {
+	Error ErrorBody `json:"error"`
+}
+
+// ErrorBody describes an error.
+type ErrorBody struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+	Code    string `json:"code,omitempty"`
+}
+
+// ModelList is the response of GET /v1/models.
+type ModelList struct {
+	Object string      `json:"object"`
+	Data   []ModelInfo `json:"data"`
+}
+
+// ModelInfo describes one model alias.
+type ModelInfo struct {
+	ID      string `json:"id"`
+	Object  string `json:"object"`
+	OwnedBy string `json:"owned_by"`
+}
