@@ -1,0 +1,142 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/SadisticGG/switchyard/internal/api"
+)
+
+// Mock is an offline provider that echoes the last user message.
+// It is used for demos, tests and load testing the gateway itself.
+type Mock struct {
+	name       string
+	latency    time.Duration
+	failStatus int
+}
+
+// NewMock returns a mock provider. If failStatus is non-zero every request
+// fails with that status, which is handy for demonstrating fallback.
+func NewMock(name string, latency time.Duration, failStatus int) *Mock {
+	return &Mock{name: name, latency: latency, failStatus: failStatus}
+}
+
+// Name implements Provider.
+func (p *Mock) Name() string { return p.name }
+
+// Complete implements Provider.
+func (p *Mock) Complete(ctx context.Context, req *api.ChatRequest, model string) (*Response, error) {
+	if err := p.fail(); err != nil {
+		return nil, err
+	}
+	if err := sleep(ctx, p.latency); err != nil {
+		return nil, &Error{Provider: p.name, Err: err}
+	}
+	reply := p.reply(req)
+	prompt, completion := countWords(req), len(strings.Fields(reply))
+	body, err := json.Marshal(api.ChatResponse{
+		ID:      "mock-" + model,
+		Object:  "chat.completion",
+		Created: time.Now().Unix(),
+		Model:   model,
+		Choices: []api.Choice{{
+			Message:      api.ResponseMessage{Role: "assistant", Content: reply},
+			FinishReason: "stop",
+		}},
+		Usage: &api.Usage{PromptTokens: prompt, CompletionTokens: completion, TotalTokens: prompt + completion},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Response{Body: body}, nil
+}
+
+// Stream implements Provider.
+func (p *Mock) Stream(ctx context.Context, req *api.ChatRequest, model string) (Stream, error) {
+	if err := p.fail(); err != nil {
+		return nil, err
+	}
+	created := time.Now().Unix()
+	chunk := func(d api.Delta, finish *string) []byte {
+		b, _ := json.Marshal(api.ChatChunk{
+			ID: "mock-" + model, Object: "chat.completion.chunk", Created: created, Model: model,
+			Choices: []api.ChunkChoice{{Delta: d, FinishReason: finish}},
+		})
+		return b
+	}
+
+	chunks := [][]byte{chunk(api.Delta{Role: "assistant"}, nil)}
+	for _, word := range strings.SplitAfter(p.reply(req), " ") {
+		chunks = append(chunks, chunk(api.Delta{Content: word}, nil))
+	}
+	stop := "stop"
+	chunks = append(chunks, chunk(api.Delta{}, &stop))
+
+	return &mockStream{ctx: ctx, provider: p.name, latency: p.latency, chunks: chunks}, nil
+}
+
+func (p *Mock) fail() error {
+	if p.failStatus == 0 {
+		return nil
+	}
+	return &Error{Provider: p.name, StatusCode: p.failStatus, Message: "simulated failure"}
+}
+
+func (p *Mock) reply(req *api.ChatRequest) string {
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == "user" {
+			text, _ := req.Messages[i].Text()
+			return fmt.Sprintf("[%s] You said: %s", p.name, text)
+		}
+	}
+	return fmt.Sprintf("[%s] Hello from the mock provider.", p.name)
+}
+
+func countWords(req *api.ChatRequest) int {
+	n := 0
+	for _, m := range req.Messages {
+		text, _ := m.Text()
+		n += len(strings.Fields(text))
+	}
+	return n
+}
+
+type mockStream struct {
+	ctx      context.Context
+	provider string
+	latency  time.Duration
+	chunks   [][]byte
+}
+
+func (s *mockStream) Recv() ([]byte, error) {
+	if len(s.chunks) == 0 {
+		return nil, io.EOF
+	}
+	if err := sleep(s.ctx, s.latency); err != nil {
+		return nil, &Error{Provider: s.provider, Err: err}
+	}
+	c := s.chunks[0]
+	s.chunks = s.chunks[1:]
+	return c, nil
+}
+
+func (s *mockStream) Close() error { return nil }
+
+// sleep waits for d or until ctx is done.
+func sleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
