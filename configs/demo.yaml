@@ -1,0 +1,24 @@
+# Runs without any API keys. Shows aliases and fallback using mock providers.
+#   go run ./cmd/switchyard -config configs/demo.yaml
+server:
+  addr: ":8080"
+  log_level: info
+
+providers:
+  - name: flaky
+    type: mock
+    mock:
+      fail_status: 503      # always fails -> triggers fallback
+  - name: steady
+    type: mock
+    mock:
+      latency: 40ms         # per chunk when streaming
+
+models:
+  - name: demo
+    targets:
+      - { provider: flaky,  model: mock-large }
+      - { provider: steady, model: mock-small }
+  - name: fast
+    targets:
+      - { provider: steady, model: mock-small }

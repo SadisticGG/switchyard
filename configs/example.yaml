@@ -1,0 +1,40 @@
+# Real providers. API keys are read from environment variables, never from this file.
+#   OPENAI_API_KEY=... ANTHROPIC_API_KEY=... go run ./cmd/switchyard -config configs/example.yaml
+# Model IDs below are examples: replace them with the models you use.
+server:
+  addr: ":8080"
+  log_level: info
+  shutdown_timeout: 15s
+
+providers:
+  - name: openai
+    type: openai
+    api_key_env: OPENAI_API_KEY
+    timeout: 30s
+
+  - name: anthropic
+    type: anthropic
+    api_key_env: ANTHROPIC_API_KEY
+    default_max_tokens: 4096
+
+  - name: gemini                     # Gemini through its OpenAI-compatible endpoint
+    type: openai
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai
+    api_key_env: GEMINI_API_KEY
+
+  - name: local                      # Ollama running on the host
+    type: openai
+    base_url: http://localhost:11434/v1
+
+models:
+  # Clients ask for "smart"; the gateway tries each target in order.
+  - name: smart
+    targets:
+      - { provider: anthropic, model: claude-sonnet-5-5 }
+      - { provider: openai,    model: gpt-4o }
+
+  - name: cheap
+    targets:
+      - { provider: gemini,    model: gemini-2.5-flash }
+      - { provider: anthropic, model: claude-haiku-5-5 }
+      - { provider: local,     model: llama3.2 }
