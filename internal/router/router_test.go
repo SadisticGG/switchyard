@@ -1,0 +1,133 @@
+package router
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"testing"
+
+	"github.com/SadisticGG/switchyard/internal/api"
+	"github.com/SadisticGG/switchyard/internal/config"
+	"github.com/SadisticGG/switchyard/internal/provider"
+)
+
+// fakeProvider fails with err (if set) and records calls.
+type fakeProvider struct {
+	name  string
+	err   error
+	calls []string
+}
+
+func (f *fakeProvider) Name() string { return f.name }
+
+func (f *fakeProvider) Complete(_ context.Context, _ *api.ChatRequest, model string) (*provider.Response, error) {
+	f.calls = append(f.calls, model)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &provider.Response{Body: []byte(f.name)}, nil
+}
+
+func (f *fakeProvider) Stream(_ context.Context, _ *api.ChatRequest, model string) (provider.Stream, error) {
+	f.calls = append(f.calls, model)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return nil, nil
+}
+
+func newRouter(t *testing.T, ps ...*fakeProvider) *Router {
+	t.Helper()
+	providers := map[string]provider.Provider{}
+	var targets []config.Target
+	for _, p := range ps {
+		providers[p.name] = p
+		targets = append(targets, config.Target{Provider: p.name, Model: p.name + "-model"})
+	}
+	r, err := New([]config.Model{{Name: "alias", Targets: targets}}, providers, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func req(model string) *api.ChatRequest { return &api.ChatRequest{Model: model} }
+
+func TestFallbackOnRetryableError(t *testing.T) {
+	a := &fakeProvider{name: "a", err: &provider.Error{Provider: "a", StatusCode: http.StatusServiceUnavailable}}
+	b := &fakeProvider{name: "b", err: &provider.Error{Provider: "b", StatusCode: http.StatusTooManyRequests}}
+	c := &fakeProvider{name: "c"}
+	r := newRouter(t, a, b, c)
+
+	resp, target, err := r.Complete(context.Background(), req("alias"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(resp.Body) != "c" || target.Provider.Name() != "c" || target.Model != "c-model" {
+		t.Errorf("served by %s/%s", target.Provider.Name(), target.Model)
+	}
+	if len(a.calls) != 1 || len(b.calls) != 1 || len(c.calls) != 1 {
+		t.Errorf("calls a=%v b=%v c=%v", a.calls, b.calls, c.calls)
+	}
+}
+
+func TestNoFallbackOnClientError(t *testing.T) {
+	a := &fakeProvider{name: "a", err: &provider.Error{Provider: "a", StatusCode: http.StatusBadRequest}}
+	b := &fakeProvider{name: "b"}
+	r := newRouter(t, a, b)
+
+	_, _, err := r.Complete(context.Background(), req("alias"))
+	var pe *provider.Error
+	if !errors.As(err, &pe) || pe.StatusCode != http.StatusBadRequest {
+		t.Fatalf("err = %v", err)
+	}
+	if len(b.calls) != 0 {
+		t.Error("fallback target must not be called for a 400")
+	}
+}
+
+func TestAllTargetsFailReturnsLastError(t *testing.T) {
+	a := &fakeProvider{name: "a", err: &provider.Error{Provider: "a", StatusCode: 500}}
+	b := &fakeProvider{name: "b", err: &provider.Error{Provider: "b", StatusCode: 502}}
+	r := newRouter(t, a, b)
+
+	_, _, err := r.Stream(context.Background(), req("alias"))
+	var pe *provider.Error
+	if !errors.As(err, &pe) || pe.Provider != "b" {
+		t.Fatalf("err = %v, want last error from b", err)
+	}
+}
+
+func TestNoFallbackAfterCancel(t *testing.T) {
+	a := &fakeProvider{name: "a", err: &provider.Error{Provider: "a", Err: context.Canceled}}
+	b := &fakeProvider{name: "b"}
+	r := newRouter(t, a, b)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := r.Complete(ctx, req("alias")); err == nil {
+		t.Fatal("expected error")
+	}
+	if len(b.calls) != 0 {
+		t.Error("must not fall back once the client is gone")
+	}
+}
+
+func TestResolve(t *testing.T) {
+	r := newRouter(t, &fakeProvider{name: "a"})
+
+	targets, err := r.Resolve("a/some-model")
+	if err != nil || len(targets) != 1 || targets[0].Model != "some-model" {
+		t.Errorf("direct addressing: %v %v", targets, err)
+	}
+	for _, m := range []string{"nope", "zzz/model", "a/"} {
+		if _, err := r.Resolve(m); !errors.Is(err, ErrUnknownModel) {
+			t.Errorf("Resolve(%q) err = %v, want ErrUnknownModel", m, err)
+		}
+	}
+	if got := r.Models(); len(got) != 1 || got[0] != "alias" {
+		t.Errorf("Models() = %v", got)
+	}
+}
