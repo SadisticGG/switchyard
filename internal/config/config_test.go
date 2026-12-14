@@ -1,0 +1,67 @@
+package config
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParseValidAppliesDefaults(t *testing.T) {
+	t.Setenv("TEST_OPENAI_KEY", "sk-test")
+	cfg, err := Parse([]byte(`
+providers:
+  - name: openai
+    type: openai
+    api_key_env: TEST_OPENAI_KEY
+  - name: claude
+    type: anthropic
+    base_url: https://example.com/
+models:
+  - name: smart
+    targets:
+      - { provider: claude, model: c1 }
+      - { provider: openai, model: o1 }
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.Server.Addr != ":8080" || cfg.Server.ShutdownTimeout != 15*time.Second {
+		t.Errorf("server defaults not applied: %+v", cfg.Server)
+	}
+	if got := cfg.Providers[0]; got.BaseURL != "https://api.openai.com/v1" || got.APIKey != "sk-test" || got.Timeout != 60*time.Second {
+		t.Errorf("openai provider = %+v", got)
+	}
+	if got := cfg.Providers[1]; got.BaseURL != "https://example.com" || got.DefaultMaxTokens != 4096 {
+		t.Errorf("anthropic provider = %+v", got)
+	}
+	if len(cfg.Models[0].Targets) != 2 {
+		t.Errorf("targets = %+v", cfg.Models[0].Targets)
+	}
+}
+
+func TestParseRejectsInvalidConfig(t *testing.T) {
+	tests := []struct {
+		name, yaml, wantErr string
+	}{
+		{"no providers", `models: []`, "at least one provider"},
+		{"unknown type", `providers: [{name: a, type: magic}]`, `unknown type "magic"`},
+		{"duplicate provider", `providers: [{name: a, type: mock}, {name: a, type: mock}]`, `duplicate name "a"`},
+		{"slash in name", `providers: [{name: a/b, type: mock}]`, "must not contain '/'"},
+		{"unknown target provider", `
+providers: [{name: a, type: mock}]
+models: [{name: m, targets: [{provider: b, model: x}]}]`, `unknown provider "b"`},
+		{"no targets", `
+providers: [{name: a, type: mock}]
+models: [{name: m}]`, "at least one target"},
+		{"unknown field", `
+providers: [{name: a, type: mock, api_key: oops}]`, "field api_key not found"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Parse([]byte(tt.yaml))
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want it to contain %q", err, tt.wantErr)
+			}
+		})
+	}
+}
