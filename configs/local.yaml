@@ -1,0 +1,37 @@
+# Full local stack: auth, PostgreSQL, Redis. Used by docker-compose.yml.
+# Providers are mocks, so no LLM API keys are needed.
+server:
+  addr: ":8080"
+  log_level: info
+
+auth:
+  enabled: true
+  admin_token_env: SWITCHYARD_ADMIN_TOKEN
+
+storage:
+  postgres_dsn_env: DATABASE_URL
+  redis_addr: redis:6379
+
+providers:
+  - name: flaky
+    type: mock
+    mock:
+      fail_status: 503
+  - name: steady
+    type: mock
+    mock:
+      latency: 40ms
+
+models:
+  - name: demo
+    targets:
+      - { provider: flaky,  model: mock-large }
+      - { provider: steady, model: mock-small }
+  - name: fast
+    targets:
+      - { provider: steady, model: mock-small }
+
+# USD per 1M tokens. The mock counts words as tokens; prices are inflated
+# so that budgets run out quickly in a demo.
+pricing:
+  - { provider: steady, model: mock-small, input: 1000, output: 2000 }

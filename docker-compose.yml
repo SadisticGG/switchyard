@@ -1,0 +1,46 @@
+# Local stack: gateway + PostgreSQL + Redis.
+#   docker compose up --build
+# The admin token below is for local development only.
+services:
+  switchyard:
+    build: .
+    command: ["-config", "/configs/local.yaml"]
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_URL: postgres://switchyard:switchyard@postgres:5432/switchyard?sslmode=disable
+      SWITCHYARD_ADMIN_TOKEN: dev-admin-token
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: switchyard
+      POSTGRES_PASSWORD: switchyard
+      POSTGRES_DB: switchyard
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U switchyard"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgdata:
