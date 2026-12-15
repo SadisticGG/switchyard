@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
 	"github.com/SadisticGG/switchyard/internal/api"
 	"github.com/SadisticGG/switchyard/internal/config"
 )
@@ -106,21 +108,22 @@ func errorFromResponse(provider string, resp *http.Response) *Error {
 
 // New builds a provider from its configuration.
 func New(cfg config.Provider) (Provider, error) {
-	client := &http.Client{
-		Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			ResponseHeaderTimeout: cfg.Timeout,
-			MaxIdleConnsPerHost:   100,
-			ForceAttemptHTTP2:     true,
-		},
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		ResponseHeaderTimeout: cfg.Timeout,
+		MaxIdleConnsPerHost:   100,
+		ForceAttemptHTTP2:     true,
 	}
+	// otelhttp adds a client span per upstream HTTP call and sends the W3C
+	// traceparent header; it is a no-op while tracing is disabled.
+	client := &http.Client{Transport: otelhttp.NewTransport(transport)}
 	switch cfg.Type {
 	case config.TypeOpenAI:
 		return NewOpenAI(cfg.Name, cfg.BaseURL, cfg.APIKey, !cfg.DisableStreamUsage, client), nil
 	case config.TypeAnthropic:
 		return NewAnthropic(cfg.Name, cfg.BaseURL, cfg.APIKey, cfg.DefaultMaxTokens, client), nil
 	case config.TypeMock:
-		return NewMock(cfg.Name, cfg.Mock.Latency, cfg.Mock.FailStatus), nil
+		return NewMock(cfg.Name, cfg.Mock.Latency, cfg.Mock.FailStatus).WithChaos(cfg.Mock.Jitter, cfg.Mock.FailRate), nil
 	default:
 		return nil, fmt.Errorf("unknown provider type %q", cfg.Type)
 	}
