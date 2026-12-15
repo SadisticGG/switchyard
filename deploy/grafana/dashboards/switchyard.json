@@ -106,7 +106,7 @@
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [{ "refId": "A", "expr": "sum(switchyard_http_requests_in_flight)", "legendFormat": "in flight" }],
       "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "line", "fillOpacity": 20 } }, "overrides": [] },
-      "options": { "legend": { "displayMode": "hidden" }, "tooltip": { "mode": "single" } }
+      "options": { "legend": { "showLegend": false, "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "single" } }
     },
     {
       "id": 12, "type": "timeseries", "title": "Tokens / s by model",
