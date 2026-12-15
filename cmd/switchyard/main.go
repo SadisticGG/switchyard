@@ -22,8 +22,12 @@ import (
 	"github.com/SadisticGG/switchyard/internal/router"
 	"github.com/SadisticGG/switchyard/internal/server"
 	"github.com/SadisticGG/switchyard/internal/storage/postgres"
+	"github.com/SadisticGG/switchyard/internal/telemetry"
 	"github.com/SadisticGG/switchyard/internal/usage"
 )
+
+// version is set at build time: -ldflags "-X main.version=v0.3.0".
+var version = "dev"
 
 func main() {
 	if err := run(); err != nil {
@@ -34,7 +38,12 @@ func main() {
 
 func run() error {
 	configPath := flag.String("config", "configs/demo.yaml", "path to the YAML config file")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("switchyard", version)
+		return nil
+	}
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
@@ -50,10 +59,20 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	shutdownTracing, err := telemetry.SetupTracing(ctx, cfg.Telemetry.Tracing, version)
+	if err != nil {
+		return err
+	}
+	if cfg.Telemetry.Tracing.Enabled {
+		logger.Info("tracing: otlp", "endpoint", cfg.Telemetry.Tracing.Endpoint, "sample_ratio", *cfg.Telemetry.Tracing.SampleRatio)
+	}
+	metrics := telemetry.NewMetrics(version)
+
 	rt, err := buildRouter(cfg, logger)
 	if err != nil {
 		return err
 	}
+	rt.WithObserver(metrics)
 
 	st, err := openStorage(ctx, cfg, logger)
 	if err != nil {
@@ -62,14 +81,21 @@ func run() error {
 	defer st.close()
 
 	recorder := usage.NewRecorder(st.usage, logger, usage.RecorderOptions{})
+	metrics.RegisterCounterFunc("usage_events_dropped_total",
+		"Usage events dropped because the write buffer was full.",
+		func() float64 { return float64(recorder.Dropped()) })
+
 	opts := server.Options{
-		Router:   rt,
-		Logger:   logger,
-		Limiter:  st.limiter,
-		Budget:   st.budget,
-		Usage:    st.usage,
-		Recorder: recorder,
-		Pricing:  usage.NewPricing(cfg.Pricing),
+		Router:      rt,
+		Logger:      logger,
+		Limiter:     st.limiter,
+		Budget:      st.budget,
+		Usage:       st.usage,
+		Recorder:    recorder,
+		Pricing:     usage.NewPricing(cfg.Pricing),
+		Metrics:     metrics,
+		MetricsPath: cfg.Telemetry.MetricsPath,
+		ReadyChecks: st.readyChecks,
 	}
 	if cfg.Auth.Enabled {
 		opts.Keys = keys.NewCache(st.keys, cfg.Auth.KeyCacheTTL)
@@ -91,7 +117,7 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("switchyard listening", "addr", cfg.Server.Addr, "models", rt.Models(), "auth", cfg.Auth.Enabled)
+		logger.Info("switchyard listening", "version", version, "addr", cfg.Server.Addr, "models", rt.Models(), "auth", cfg.Auth.Enabled)
 		errCh <- srv.ListenAndServe()
 	}()
 
@@ -113,6 +139,9 @@ func run() error {
 	}
 	if err := recorder.Close(shutdownCtx); err != nil {
 		logger.Error("flush usage events", "error", err)
+	}
+	if err := shutdownTracing(shutdownCtx); err != nil {
+		logger.Error("flush traces", "error", err)
 	}
 	if n := recorder.Dropped(); n > 0 {
 		logger.Warn("usage events dropped", "count", n)
@@ -143,6 +172,8 @@ type storage struct {
 	limiter limits.RateLimiter
 	budget  limits.Budget
 	closers []func()
+	// readyChecks ping the external dependencies for /readyz.
+	readyChecks map[string]func(context.Context) error
 }
 
 func (s *storage) close() {
@@ -152,7 +183,7 @@ func (s *storage) close() {
 }
 
 func openStorage(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*storage, error) {
-	st := &storage{}
+	st := &storage{readyChecks: map[string]func(context.Context) error{}}
 
 	if cfg.Storage.PostgresDSN != "" {
 		connectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -163,6 +194,7 @@ func openStorage(ctx context.Context, cfg *config.Config, logger *slog.Logger) (
 		}
 		st.keys, st.usage = db, db
 		st.closers = append(st.closers, db.Close)
+		st.readyChecks["postgres"] = db.Ping
 		logger.Info("storage: postgres")
 	} else {
 		st.keys, st.usage = keys.NewMemoryStore(), usage.NewMemoryStore()
@@ -185,6 +217,7 @@ func openStorage(ctx context.Context, cfg *config.Config, logger *slog.Logger) (
 		st.limiter = limits.NewRedisRateLimiter(client)
 		st.budget = limits.NewRedisBudget(client, spendSource)
 		st.closers = append(st.closers, func() { _ = client.Close() })
+		st.readyChecks["redis"] = func(ctx context.Context) error { return client.Ping(ctx).Err() }
 		logger.Info("limits: redis", "addr", cfg.Storage.RedisAddr)
 	} else {
 		st.limiter = limits.NewMemoryRateLimiter()
