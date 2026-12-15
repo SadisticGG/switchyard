@@ -30,9 +30,12 @@ your application and into one small, observable service.
 - **Cost tracking**: token usage and USD cost per request, including streams, from a price table
 - **Budgets and rate limits**: monthly USD caps and requests-per-minute per key, shared across instances via Redis
 - **Per-key model allowlists** and an **admin API** for keys and usage reports
+- **Observability**: Prometheus metrics (latency, time to first token, fallbacks, tokens, spend),
+  OpenTelemetry traces with GenAI attributes, trace IDs in logs, a ready-made Grafana dashboard
+- **Health probes**: `/healthz` (liveness) and `/readyz` (PostgreSQL and Redis reachable)
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next: Prometheus/OpenTelemetry,
-semantic caching, smart routing and an admin UI.
+See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next: semantic caching,
+smart routing and an admin UI.
 
 ## Quick start (no API keys needed)
 
@@ -109,6 +112,44 @@ curl -s localhost:8080/admin/keys/key_9f2c.../usage -H 'Authorization: Bearer de
 | Over the per-minute limit | 429 + `Retry-After` | `rate_limit_exceeded` |
 | Monthly budget spent | 429 | `budget_exceeded` |
 
+## Observability
+
+The compose stack also starts Prometheus, Grafana and Jaeger. Its mock providers
+have random latency and failures, so the graphs show something real. Generate traffic:
+
+```bash
+go run ./cmd/loadgen -key sy-Qm3x7a... -duration 5m -concurrency 8
+```
+
+- **Grafana**, http://localhost:3000: the "Switchyard — LLM gateway" dashboard shows request rate, error rate,
+  p50/p95/p99 latency, time to first token per provider, provider calls by outcome, fallbacks,
+  rejections by reason, tokens/s and spend per model.
+- **Jaeger**, http://localhost:16686: one trace per request. Each provider attempt is a span
+  (`chat mock-large`) with `gen_ai.*` attributes and token counts; a failed attempt followed by
+  a fallback is easy to spot. Access logs carry the same `trace_id`.
+- **Prometheus**, http://localhost:9090; raw metrics are at http://localhost:8080/metrics.
+
+| Metric | Labels | |
+|---|---|---|
+| `switchyard_http_requests_total` | route, status | Requests; route is the mux pattern, so cardinality stays bounded |
+| `switchyard_http_request_duration_seconds` | route | Full request latency, to the last streamed byte |
+| `switchyard_time_to_first_token_seconds` | provider | Streaming: request start to the first chunk sent |
+| `switchyard_upstream_attempts_total` | provider, outcome | success, retryable_error, error, canceled |
+| `switchyard_fallbacks_total` | model, from_provider | A target failed and the next one was tried |
+| `switchyard_tokens_total` | provider, model, type | Prompt and completion tokens |
+| `switchyard_cost_usd_total` | provider, model | Spend from the price table |
+| `switchyard_rejections_total` | reason | unauthorized, model_not_allowed, rate_limited, budget_exceeded |
+| `switchyard_usage_events_dropped_total` | | Usage events lost because the write buffer was full |
+
+```yaml
+telemetry:
+  metrics_path: /metrics
+  tracing:
+    enabled: true
+    endpoint: http://jaeger:4318   # any OTLP/HTTP collector; OTEL_EXPORTER_OTLP_* env vars also work
+    sample_ratio: 0.1              # parent-based: incoming sampled traces are always kept
+```
+
 ## Using real providers
 
 ```bash
@@ -184,6 +225,8 @@ internal/keys       virtual keys, hashing, lookup cache
 internal/usage      cost calculation, async batched usage recorder
 internal/limits     rate limiter and budgets (in-memory and Redis)
 internal/storage    PostgreSQL store with embedded migrations
+internal/telemetry  Prometheus metrics, OpenTelemetry tracing setup
+cmd/loadgen         traffic generator for demos and smoke tests
 ```
 
 Design notes and trade-offs: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -193,7 +236,7 @@ Design notes and trade-offs: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ```bash
 make test          # unit tests: go test -race ./...
 make integration   # PostgreSQL + Redis tests in containers (needs Docker)
-make up            # docker compose: gateway + PostgreSQL + Redis
+make up            # docker compose: gateway, PostgreSQL, Redis, Prometheus, Grafana, Jaeger
 make lint          # golangci-lint
 make cover   # coverage report
 ```

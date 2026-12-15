@@ -11,17 +11,20 @@ Each milestone ends with green CI, updated docs and something you can demo.
 - Structured logs (slog), request IDs, panic recovery, graceful shutdown
 - Unit + end-to-end tests, Dockerfile, GitHub Actions CI
 
-## M2 — Keys, usage and money ✅ (current)
+## M2 — Keys, usage and money ✅
 - Virtual API keys (hashed, stored in PostgreSQL), per-key allowed models
 - Token usage and cost accounting per request, streams included (price table in config)
 - Budgets per key (monthly USD cap) and rate limits (Redis fixed window)
 - Admin API for keys and usage reports
 - Embedded migrations, integration tests with testcontainers, docker compose stack
 
-## M3 — Observability
-- Prometheus metrics: requests, latency, time-to-first-token, tokens, cost, fallbacks
-- OpenTelemetry traces (gateway → provider spans)
-- Grafana dashboard + `docker compose` stack (gateway, Postgres, Redis, Prometheus, Grafana)
+## M3 — Observability ✅ (current)
+- Prometheus metrics: requests, latency, time to first token, provider outcomes, fallbacks, tokens, cost, rejections
+- OpenTelemetry traces: server span, one client span per provider attempt with GenAI semantic-convention attributes,
+  outgoing HTTP spans with W3C trace context; trace IDs in access logs
+- `/readyz` with PostgreSQL and Redis checks
+- Grafana dashboard provisioned in the `docker compose` stack (Prometheus, Grafana, Jaeger)
+- Chaos options for the mock provider (random latency and failures) and a load generator
 
 ## M4 — Caching
 - Exact-match response cache (Redis)

@@ -36,11 +36,12 @@ client ────────────────────────�
 | `internal/usage` | Usage events, pricing, asynchronous batched recorder |
 | `internal/limits` | Rate limiter and monthly budgets, in-memory and Redis implementations |
 | `internal/storage/postgres` | PostgreSQL implementation of the key and usage stores, embedded migrations |
+| `internal/telemetry` | Prometheus metrics registry and OpenTelemetry tracer setup |
 
 ## Request lifecycle (with auth)
 
 ```
-request ─▶ request-id ─▶ access log ─▶ recover ─▶ authenticate ─▶ parse
+request ─▶ server span ─▶ request-id ─▶ access log + metrics ─▶ recover ─▶ authenticate ─▶ parse
         ─▶ allowlist ─▶ rate limit (Redis) ─▶ budget (Redis) ─▶ router ─▶ provider
         ─▶ response ─▶ cost = usage × price ─▶ budget += cost ─▶ recorder ⇢ PostgreSQL (batched)
 ```
@@ -68,7 +69,8 @@ which is worth trying elsewhere.
 a long stream must not be cut off, but a provider that never answers must be.
 
 **Standard library first.** Routing uses Go 1.22+ `http.ServeMux` patterns and logging uses
-`log/slog`. Runtime dependencies are only the YAML parser, `pgx` and `go-redis`.
+`log/slog`. Runtime dependencies are the YAML parser, `pgx`, `go-redis`, the Prometheus client
+and OpenTelemetry.
 
 ## Keys, usage and limits (M2)
 
@@ -111,3 +113,34 @@ unidentified caller is not acceptable.
 
 **Migrations are embedded** in the binary and applied at startup inside one transaction, guarded
 by a PostgreSQL advisory lock so several instances can start at once.
+
+## Observability (M3)
+
+**Metrics on a private registry.** `telemetry.Metrics` owns its Prometheus registry instead of the
+global one, so tests create as many as they like and nothing from imported libraries leaks in.
+Every method is safe on a nil receiver: the server and router call it unconditionally and
+tests that don't care about metrics pass nothing.
+
+**Bounded label cardinality.** The `route` label is the matched `ServeMux` pattern
+(`POST /v1/chat/completions`, `GET /admin/keys/{id}`), never the raw path, and unmatched
+requests share one `unmatched` value. Key IDs are deliberately not labels: per-key numbers live in
+PostgreSQL and the admin API, where an unbounded number of keys costs nothing.
+
+**What latency means for an LLM gateway.** Total request time mostly measures how long the model
+talks. The numbers that show gateway or provider trouble are time to first token (streaming)
+and per-attempt latency by provider, so both are separate histograms with buckets up to 60s.
+
+**One span per provider attempt.** The router opens a client span `chat {model}` for each target
+it tries, with OpenTelemetry GenAI attributes (`gen_ai.provider.name`, `gen_ai.request.model`,
+`gen_ai.usage.input_tokens`...) plus the alias and attempt number. A fallback shows up in Jaeger
+as a red span followed by a green one under the same request. For streams the span stays open
+until the stream is closed, so it covers the whole generation and carries the final token counts.
+`otelhttp` adds the raw HTTP span underneath and propagates `traceparent` upstream.
+
+**Sampling.** Parent-based ratio sampling: a request that arrives with a sampled trace is always
+recorded, so a caller's trace is never cut in half; for new traces `sample_ratio` applies.
+With tracing disabled the global no-op provider makes spans essentially free.
+
+**Liveness vs readiness.** `/healthz` answers while the process runs; `/readyz` pings PostgreSQL
+and Redis and returns 503 with the failing check, so an orchestrator stops sending traffic
+without restarting a gateway that is only waiting for a dependency.
