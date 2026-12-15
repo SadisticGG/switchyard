@@ -8,11 +8,17 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/SadisticGG/switchyard/internal/api"
+	"github.com/SadisticGG/switchyard/internal/keys"
+	"github.com/SadisticGG/switchyard/internal/limits"
 	"github.com/SadisticGG/switchyard/internal/provider"
 	"github.com/SadisticGG/switchyard/internal/router"
+	"github.com/SadisticGG/switchyard/internal/usage"
 )
 
 const maxBodyBytes = 10 << 20 // 10 MiB
@@ -23,36 +29,69 @@ const (
 	HeaderModel    = "X-Switchyard-Model"
 )
 
+// StatusClientClosed is logged when the client disconnects (nginx convention).
+const StatusClientClosed = 499
+
+// Options wires the server's dependencies. Only Router and Logger are required.
+type Options struct {
+	Router *router.Router
+	Logger *slog.Logger
+
+	// Keys enables authentication when non-nil.
+	Keys *keys.Cache
+	// KeyStore and AdminToken enable the admin API when both are set.
+	KeyStore   keys.Store
+	AdminToken string
+
+	Limiter  limits.RateLimiter
+	Budget   limits.Budget
+	Usage    usage.Store     // read side, for admin reports
+	Recorder *usage.Recorder // write side; nil disables usage recording
+	Pricing  usage.Pricing
+
+	Now func() time.Time
+}
+
 // Server holds the HTTP handlers.
 type Server struct {
-	router *router.Router
-	logger *slog.Logger
+	Options
 }
 
 // New returns the gateway's HTTP handler with middleware applied.
-func New(rt *router.Router, logger *slog.Logger) http.Handler {
-	s := &Server{router: rt, logger: logger}
+func New(o Options) http.Handler {
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	s := &Server{Options: o}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/chat/completions", s.handleChatCompletions)
-	mux.HandleFunc("GET /v1/models", s.handleModels)
+	mux.Handle("POST /v1/chat/completions", s.authenticate(http.HandlerFunc(s.handleChatCompletions)))
+	mux.Handle("GET /v1/models", s.authenticate(http.HandlerFunc(s.handleModels)))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = io.WriteString(w, "ok")
 	})
+	if o.KeyStore != nil && o.AdminToken != "" {
+		s.registerAdmin(mux)
+	}
 
-	return requestID(logRequests(logger, recoverPanics(logger, mux)))
+	return requestID(logRequests(o.Logger, recoverPanics(o.Logger, mux)))
 }
 
-func (s *Server) handleModels(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	key := keyFrom(r.Context())
 	list := api.ModelList{Object: "list", Data: []api.ModelInfo{}}
-	for _, name := range s.router.Models() {
+	for _, name := range s.Router.Models() {
+		if key != nil && !key.Allows(name) {
+			continue
+		}
 		list.Data = append(list.Data, api.ModelInfo{ID: name, Object: "model", OwnedBy: "switchyard"})
 	}
 	writeJSON(w, http.StatusOK, list)
 }
 
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+	start := s.Now()
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
@@ -69,26 +108,76 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.Stream {
-		s.stream(w, r, req)
+	key := keyFrom(r.Context())
+	if key != nil && !s.enforceLimits(w, r, key, req) {
 		return
 	}
 
-	resp, target, err := s.router.Complete(r.Context(), req)
+	rec := pending{key: key, model: req.Model, streamed: req.Stream, start: start}
+	if req.Stream {
+		s.stream(w, r, req, rec)
+		return
+	}
+
+	resp, target, err := s.Router.Complete(r.Context(), req)
 	if err != nil {
-		s.writeRouteError(w, r, err)
+		s.record(r.Context(), rec, target, s.writeRouteError(w, r, err), nil)
 		return
 	}
 	setTargetHeaders(w, target)
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(resp.Body)
+	s.record(r.Context(), rec, target, http.StatusOK, resp.Usage)
 }
 
-func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatRequest) {
+// enforceLimits applies the key's model allowlist, rate limit and budget.
+// It writes the rejection and returns false when the request must not proceed.
+//
+// If Redis or the database is unavailable the request is allowed (fail-open):
+// an outage of the accounting path should not take LLM traffic down with it.
+func (s *Server) enforceLimits(w http.ResponseWriter, r *http.Request, key *keys.Key, req *api.ChatRequest) bool {
 	ctx := r.Context()
-	stream, target, err := s.router.Stream(ctx, req)
+	if !key.Allows(req.Model) {
+		writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed",
+			fmt.Sprintf("this API key may not use model %q", req.Model))
+		return false
+	}
+
+	if key.RPMLimit != nil && s.Limiter != nil {
+		d, err := s.Limiter.Allow(ctx, key.ID, *key.RPMLimit)
+		switch {
+		case err != nil:
+			s.Logger.ErrorContext(ctx, "rate limiter unavailable, allowing request", "key_id", key.ID, "error", err)
+		case !d.Allowed:
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(d.RetryAfter.Seconds()))))
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded",
+				fmt.Sprintf("rate limit of %d requests per minute exceeded", *key.RPMLimit))
+			return false
+		default:
+			w.Header().Set("X-RateLimit-Limit", strconv.Itoa(*key.RPMLimit))
+			w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(d.Remaining))
+		}
+	}
+
+	if key.MonthlyBudgetMicros != nil && s.Budget != nil {
+		spent, err := s.Budget.Spent(ctx, key.ID)
+		switch {
+		case err != nil:
+			s.Logger.ErrorContext(ctx, "budget check unavailable, allowing request", "key_id", key.ID, "error", err)
+		case spent >= *key.MonthlyBudgetMicros:
+			writeError(w, http.StatusTooManyRequests, "insufficient_quota", "budget_exceeded",
+				fmt.Sprintf("monthly budget of $%.2f is exhausted", usage.MicrosToUSD(*key.MonthlyBudgetMicros)))
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatRequest, rec pending) {
+	ctx := r.Context()
+	stream, target, err := s.Router.Stream(ctx, req)
 	if err != nil {
-		s.writeRouteError(w, r, err)
+		s.record(ctx, rec, target, s.writeRouteError(w, r, err), nil)
 		return
 	}
 	defer stream.Close()
@@ -102,6 +191,10 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 	h.Set("X-Accel-Buffering", "no") // disable buffering in nginx-like proxies
 	w.WriteHeader(http.StatusOK)
 
+	// Whatever happens, bill what the upstream reported.
+	status := http.StatusOK
+	defer func() { s.record(ctx, rec, target, status, stream.Usage()) }()
+
 	for {
 		chunk, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
@@ -111,10 +204,12 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 		}
 		if err != nil {
 			if ctx.Err() != nil {
-				return // client went away
+				status = StatusClientClosed
+				return
 			}
 			// Headers are already sent: report the error in-stream, as OpenAI does.
-			s.logger.ErrorContext(ctx, "stream interrupted", "provider", target.Provider.Name(), "error", err)
+			status = http.StatusBadGateway
+			s.Logger.ErrorContext(ctx, "stream interrupted", "provider", target.Provider.Name(), "error", err)
 			payload, _ := json.Marshal(api.ErrorResponse{Error: api.ErrorBody{
 				Message: err.Error(), Type: "upstream_error",
 			}})
@@ -123,22 +218,69 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 			return
 		}
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", chunk); err != nil {
+			status = StatusClientClosed
 			return
 		}
 		if err := rc.Flush(); err != nil {
+			status = StatusClientClosed
 			return
 		}
 	}
 }
 
-// writeRouteError maps router and provider errors to HTTP responses.
-func (s *Server) writeRouteError(w http.ResponseWriter, r *http.Request, err error) {
+// pending holds what is known about a request before it is routed.
+type pending struct {
+	key      *keys.Key
+	model    string
+	streamed bool
+	start    time.Time
+}
+
+// record computes the cost of a finished request, charges the key's budget
+// and queues a usage event.
+func (s *Server) record(ctx context.Context, p pending, t router.Target, status int, u *api.Usage) {
+	ev := usage.Event{
+		RequestID: RequestIDFrom(ctx),
+		Model:     p.model,
+		Status:    status,
+		Latency:   s.Now().Sub(p.start),
+		Streamed:  p.streamed,
+		CreatedAt: p.start.UTC(),
+	}
+	if t.Provider != nil {
+		ev.Provider, ev.UpstreamModel = t.Provider.Name(), t.Model
+	}
+	if u != nil {
+		ev.PromptTokens, ev.CompletionTokens = u.PromptTokens, u.CompletionTokens
+		cost, priced := s.Pricing.Cost(ev.Provider, ev.UpstreamModel, u)
+		if !priced {
+			s.Logger.DebugContext(ctx, "no price configured", "provider", ev.Provider, "model", ev.UpstreamModel)
+		}
+		ev.CostMicros = cost
+	}
+	if p.key != nil {
+		ev.KeyID = p.key.ID
+		if ev.CostMicros > 0 && s.Budget != nil {
+			// The client may be gone; still charge the key.
+			if err := s.Budget.Add(context.WithoutCancel(ctx), p.key.ID, ev.CostMicros); err != nil {
+				s.Logger.ErrorContext(ctx, "charge budget", "key_id", p.key.ID, "error", err)
+			}
+		}
+	}
+	if s.Recorder != nil {
+		s.Recorder.Record(ev)
+	}
+}
+
+// writeRouteError maps router and provider errors to HTTP responses
+// and returns the status that was sent.
+func (s *Server) writeRouteError(w http.ResponseWriter, r *http.Request, err error) int {
 	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
-		return // client disconnected; nobody is listening
+		return StatusClientClosed // nobody is listening
 	}
 	if errors.Is(err, router.ErrUnknownModel) {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", err.Error())
-		return
+		return http.StatusNotFound
 	}
 
 	var pe *provider.Error
@@ -151,13 +293,14 @@ func (s *Server) writeRouteError(w http.ResponseWriter, r *http.Request, err err
 			// The client authenticated fine with us; the gateway's upstream key is wrong.
 			status = http.StatusBadGateway
 		}
-		s.logger.WarnContext(r.Context(), "request failed", "error", err)
+		s.Logger.WarnContext(r.Context(), "request failed", "error", err)
 		writeError(w, status, "upstream_error", "", err.Error())
-		return
+		return status
 	}
 
-	s.logger.ErrorContext(r.Context(), "unexpected error", "error", err)
+	s.Logger.ErrorContext(r.Context(), "unexpected error", "error", err)
 	writeError(w, http.StatusInternalServerError, "server_error", "", "internal error")
+	return http.StatusInternalServerError
 }
 
 func setTargetHeaders(w http.ResponseWriter, t router.Target) {

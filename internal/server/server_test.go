@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -9,16 +10,36 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SadisticGG/switchyard/internal/api"
 	"github.com/SadisticGG/switchyard/internal/config"
+	"github.com/SadisticGG/switchyard/internal/keys"
+	"github.com/SadisticGG/switchyard/internal/limits"
 	"github.com/SadisticGG/switchyard/internal/provider"
 	"github.com/SadisticGG/switchyard/internal/router"
+	"github.com/SadisticGG/switchyard/internal/usage"
 )
 
-// newTestServer wires the real router and mock providers:
+const adminToken = "test-admin-token"
+
+type testEnv struct {
+	srv      *httptest.Server
+	usage    *usage.MemoryStore
+	recorder *usage.Recorder
+}
+
+// flush waits until all recorded events reached the usage store.
+func (e *testEnv) flush(t *testing.T) {
+	t.Helper()
+	if err := e.recorder.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// newTestEnv wires the real router and mock providers:
 // "demo" tries a provider that always returns 503, then a healthy one.
-func newTestServer(t *testing.T) *httptest.Server {
+func newTestEnv(t *testing.T, auth bool) *testEnv {
 	t.Helper()
 	providers := map[string]provider.Provider{
 		"flaky":  provider.NewMock("flaky", 0, http.StatusServiceUnavailable),
@@ -34,14 +55,45 @@ func newTestServer(t *testing.T) *httptest.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(New(rt, logger))
+
+	store := usage.NewMemoryStore()
+	recorder := usage.NewRecorder(store, logger, usage.RecorderOptions{FlushInterval: 10 * time.Millisecond})
+	opts := Options{
+		Router:   rt,
+		Logger:   logger,
+		Usage:    store,
+		Recorder: recorder,
+		// $1 per token in and out, so costs are easy to assert.
+		Pricing: usage.NewPricing([]config.Price{{Provider: "steady", Model: "small", Input: 1e6, Output: 1e6}}),
+		Limiter: limits.NewMemoryRateLimiter(),
+		Budget: limits.NewMemoryBudget(func(ctx context.Context, keyID string, since time.Time) (int64, error) {
+			s, err := store.Summary(ctx, keyID, since)
+			return s.CostMicros, err
+		}),
+	}
+	if auth {
+		ks := keys.NewMemoryStore()
+		opts.Keys = keys.NewCache(ks, time.Minute)
+		opts.KeyStore = ks
+		opts.AdminToken = adminToken
+	}
+	srv := httptest.NewServer(New(opts))
 	t.Cleanup(srv.Close)
-	return srv
+	t.Cleanup(func() { _ = recorder.Close(context.Background()) })
+	return &testEnv{srv: srv, usage: store, recorder: recorder}
 }
 
-func post(t *testing.T, srv *httptest.Server, body string) *http.Response {
+func do(t *testing.T, srv *httptest.Server, method, path, token, body string) *http.Response {
 	t.Helper()
-	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+	req, err := http.NewRequestWithContext(context.Background(), method, srv.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,9 +101,23 @@ func post(t *testing.T, srv *httptest.Server, body string) *http.Response {
 	return resp
 }
 
+func chat(t *testing.T, srv *httptest.Server, token, body string) *http.Response {
+	t.Helper()
+	return do(t, srv, http.MethodPost, "/v1/chat/completions", token, body)
+}
+
+func decode[T any](t *testing.T, resp *http.Response) T {
+	t.Helper()
+	var v T
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
 func TestChatCompletionWithFallback(t *testing.T) {
-	srv := newTestServer(t)
-	resp := post(t, srv, `{"model":"demo","messages":[{"role":"user","content":"ping"}]}`)
+	env := newTestEnv(t, false)
+	resp := chat(t, env.srv, "", `{"model":"demo","messages":[{"role":"user","content":"ping"}]}`)
 
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
@@ -62,27 +128,15 @@ func TestChatCompletionWithFallback(t *testing.T) {
 	if resp.Header.Get(HeaderRequestID) == "" {
 		t.Error("missing request id")
 	}
-	var got api.ChatResponse
-	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
-		t.Fatal(err)
-	}
+	got := decode[api.ChatResponse](t, resp)
 	if !strings.Contains(got.Choices[0].Message.Content, "ping") {
 		t.Errorf("content = %q", got.Choices[0].Message.Content)
 	}
 }
 
-func TestChatCompletionStream(t *testing.T) {
-	srv := newTestServer(t)
-	resp := post(t, srv, `{"model":"demo","stream":true,"messages":[{"role":"user","content":"stream me"}]}`)
-
-	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
-		t.Fatalf("status = %d, content-type = %q", resp.StatusCode, resp.Header.Get("Content-Type"))
-	}
-
-	var (
-		text strings.Builder
-		done bool
-	)
+func readStream(t *testing.T, resp *http.Response) (text string, sawUsage, done bool) {
+	t.Helper()
+	var sb strings.Builder
 	sc := bufio.NewScanner(resp.Body)
 	for sc.Scan() {
 		data, ok := strings.CutPrefix(sc.Text(), "data: ")
@@ -90,25 +144,72 @@ func TestChatCompletionStream(t *testing.T) {
 			continue
 		}
 		if data == "[DONE]" {
-			done = true
-			break
+			return sb.String(), sawUsage, true
 		}
 		var c api.ChatChunk
 		if err := json.Unmarshal([]byte(data), &c); err != nil {
 			t.Fatalf("bad chunk %q: %v", data, err)
 		}
-		text.WriteString(c.Choices[0].Delta.Content)
+		if c.Usage != nil {
+			sawUsage = true
+		}
+		if len(c.Choices) > 0 {
+			sb.WriteString(c.Choices[0].Delta.Content)
+		}
 	}
+	return sb.String(), sawUsage, false
+}
+
+func TestChatCompletionStream(t *testing.T) {
+	env := newTestEnv(t, false)
+	resp := chat(t, env.srv, "", `{"model":"demo","stream":true,"messages":[{"role":"user","content":"stream me"}]}`)
+
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("status = %d, content-type = %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	text, sawUsage, done := readStream(t, resp)
 	if !done {
 		t.Error("stream did not end with [DONE]")
 	}
-	if !strings.Contains(text.String(), "stream me") {
-		t.Errorf("streamed text = %q", text.String())
+	if sawUsage {
+		t.Error("usage chunk sent although the client did not ask for it")
+	}
+	if !strings.Contains(text, "stream me") {
+		t.Errorf("streamed text = %q", text)
+	}
+
+	env.flush(t)
+	events := env.usage.Events()
+	if len(events) != 1 || !events[0].Streamed || events[0].CompletionTokens == 0 {
+		t.Errorf("streamed request not billed: %+v", events)
+	}
+}
+
+func TestUsageRecordedWithCost(t *testing.T) {
+	env := newTestEnv(t, false)
+	chat(t, env.srv, "", `{"model":"demo","messages":[{"role":"user","content":"one two"}]}`)
+	chat(t, env.srv, "", `{"model":"down","messages":[{"role":"user","content":"x"}]}`)
+	env.flush(t)
+
+	events := env.usage.Events()
+	if len(events) != 2 {
+		t.Fatalf("events = %+v", events)
+	}
+	ok := events[0]
+	// prompt "one two" = 2 tokens, reply "[steady] You said: one two" = 5 tokens, $1 each.
+	if ok.Status != 200 || ok.Provider != "steady" || ok.PromptTokens != 2 || ok.CompletionTokens != 5 || ok.CostMicros != 7_000_000 {
+		t.Errorf("success event = %+v", ok)
+	}
+	if ok.RequestID == "" || ok.Model != "demo" {
+		t.Errorf("success event metadata = %+v", ok)
+	}
+	if failed := events[1]; failed.Status != http.StatusBadGateway || failed.CostMicros != 0 {
+		t.Errorf("failed event = %+v", failed)
 	}
 }
 
 func TestErrors(t *testing.T) {
-	srv := newTestServer(t)
+	env := newTestEnv(t, false)
 	tests := []struct {
 		name, body string
 		status     int
@@ -122,52 +223,178 @@ func TestErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resp := post(t, srv, tt.body)
+			resp := chat(t, env.srv, "", tt.body)
 			if resp.StatusCode != tt.status {
 				t.Errorf("status = %d, want %d", resp.StatusCode, tt.status)
 			}
-			var e api.ErrorResponse
-			if err := json.NewDecoder(resp.Body).Decode(&e); err != nil || e.Error.Message == "" {
-				t.Errorf("bad error body: %+v, %v", e, err)
-			}
-			if e.Error.Code != tt.code {
-				t.Errorf("code = %q, want %q", e.Error.Code, tt.code)
+			e := decode[api.ErrorResponse](t, resp)
+			if e.Error.Message == "" || e.Error.Code != tt.code {
+				t.Errorf("error = %+v, want code %q", e.Error, tt.code)
 			}
 		})
 	}
 }
 
 func TestModelsAndHealth(t *testing.T) {
-	srv := newTestServer(t)
+	env := newTestEnv(t, false)
 
-	resp, err := http.Get(srv.URL + "/v1/models")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var list api.ModelList
-	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
-		t.Fatal(err)
-	}
+	list := decode[api.ModelList](t, do(t, env.srv, http.MethodGet, "/v1/models", "", ""))
 	if len(list.Data) != 2 || list.Data[0].ID != "demo" {
 		t.Errorf("models = %+v", list.Data)
 	}
+	if resp := do(t, env.srv, http.MethodGet, "/healthz", "", ""); resp.StatusCode != http.StatusOK {
+		t.Errorf("healthz = %d", resp.StatusCode)
+	}
+	if resp := do(t, env.srv, http.MethodGet, "/v1/chat/completions", "", ""); resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("GET chat completions = %d, want 405", resp.StatusCode)
+	}
+	if resp := do(t, env.srv, http.MethodGet, "/admin/keys", adminToken, ""); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("admin API must not exist without auth, got %d", resp.StatusCode)
+	}
+}
 
-	health, err := http.Get(srv.URL + "/healthz")
-	if err != nil {
-		t.Fatal(err)
+// createKey uses the admin API and returns the key's id and secret.
+func createKey(t *testing.T, env *testEnv, body string) (id, secret string) {
+	t.Helper()
+	resp := do(t, env.srv, http.MethodPost, "/admin/keys", adminToken, body)
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("create key: %d %s", resp.StatusCode, b)
 	}
-	health.Body.Close()
-	if health.StatusCode != http.StatusOK {
-		t.Errorf("healthz = %d", health.StatusCode)
+	v := decode[keyView](t, resp)
+	if !strings.HasPrefix(v.Secret, keys.SecretPrefix) || !strings.HasPrefix(v.Secret, v.Prefix) {
+		t.Fatalf("bad secret %q / prefix %q", v.Secret, v.Prefix)
+	}
+	return v.ID, v.Secret
+}
+
+const hello = `{"model":"demo","messages":[{"role":"user","content":"hi"}]}`
+
+func TestAuthentication(t *testing.T) {
+	env := newTestEnv(t, true)
+	_, secret := createKey(t, env, `{"name":"ci"}`)
+
+	tests := []struct {
+		name, token string
+		status      int
+		code        string
+	}{
+		{"no key", "", http.StatusUnauthorized, "missing_api_key"},
+		{"wrong key", "sy-nope", http.StatusUnauthorized, "invalid_api_key"},
+		{"admin token is not an API key", adminToken, http.StatusUnauthorized, "invalid_api_key"},
+		{"valid key", secret, http.StatusOK, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := chat(t, env.srv, tt.token, hello)
+			if resp.StatusCode != tt.status {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tt.status)
+			}
+			if tt.code != "" {
+				if e := decode[api.ErrorResponse](t, resp); e.Error.Code != tt.code {
+					t.Errorf("code = %q, want %q", e.Error.Code, tt.code)
+				}
+			}
+		})
+	}
+}
+
+func TestAdminRequiresToken(t *testing.T) {
+	env := newTestEnv(t, true)
+	for _, token := range []string{"", "wrong"} {
+		if resp := do(t, env.srv, http.MethodGet, "/admin/keys", token, ""); resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("token %q: status = %d", token, resp.StatusCode)
+		}
+	}
+	if resp := do(t, env.srv, http.MethodPost, "/admin/keys", adminToken, `{"name":""}`); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("empty name: status = %d", resp.StatusCode)
+	}
+	if resp := do(t, env.srv, http.MethodPost, "/admin/keys", adminToken, `{"name":"x","rpm":5}`); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("unknown field: status = %d", resp.StatusCode)
+	}
+}
+
+func TestRevokedKeyIsRejected(t *testing.T) {
+	env := newTestEnv(t, true)
+	id, secret := createKey(t, env, `{"name":"temp"}`)
+
+	if resp := chat(t, env.srv, secret, hello); resp.StatusCode != http.StatusOK {
+		t.Fatalf("before revoke: %d", resp.StatusCode)
+	}
+	if resp := do(t, env.srv, http.MethodDelete, "/admin/keys/"+id, adminToken, ""); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke: %d", resp.StatusCode)
+	}
+	// The key was cached by the first request; revocation must still apply at once.
+	if resp := chat(t, env.srv, secret, hello); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("after revoke: %d", resp.StatusCode)
+	}
+	if resp := do(t, env.srv, http.MethodDelete, "/admin/keys/key_missing", adminToken, ""); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("revoke unknown: %d", resp.StatusCode)
 	}
 
-	wrongMethod, err := http.Get(srv.URL + "/v1/chat/completions")
-	if err != nil {
-		t.Fatal(err)
+	list := decode[map[string][]keyView](t, do(t, env.srv, http.MethodGet, "/admin/keys", adminToken, ""))
+	if len(list["data"]) != 1 || list["data"][0].RevokedAt == nil || list["data"][0].Secret != "" {
+		t.Errorf("list = %+v", list)
 	}
-	wrongMethod.Body.Close()
-	if wrongMethod.StatusCode != http.StatusMethodNotAllowed {
-		t.Errorf("GET chat completions = %d, want 405", wrongMethod.StatusCode)
+}
+
+func TestAllowedModels(t *testing.T) {
+	env := newTestEnv(t, true)
+	_, secret := createKey(t, env, `{"name":"limited","allowed_models":["demo"]}`)
+
+	if resp := chat(t, env.srv, secret, hello); resp.StatusCode != http.StatusOK {
+		t.Errorf("allowed model: %d", resp.StatusCode)
+	}
+	resp := chat(t, env.srv, secret, `{"model":"steady/small","messages":[{"role":"user","content":"x"}]}`)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("other model: %d", resp.StatusCode)
+	}
+
+	list := decode[api.ModelList](t, do(t, env.srv, http.MethodGet, "/v1/models", secret, ""))
+	if len(list.Data) != 1 || list.Data[0].ID != "demo" {
+		t.Errorf("models visible to key = %+v", list.Data)
+	}
+}
+
+func TestRateLimit(t *testing.T) {
+	env := newTestEnv(t, true)
+	_, secret := createKey(t, env, `{"name":"slow","rpm_limit":2}`)
+
+	for i := range 2 {
+		if resp := chat(t, env.srv, secret, hello); resp.StatusCode != http.StatusOK {
+			t.Fatalf("request %d: %d", i, resp.StatusCode)
+		}
+	}
+	resp := chat(t, env.srv, secret, hello)
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" {
+		t.Errorf("third request: %d, Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	if e := decode[api.ErrorResponse](t, resp); e.Error.Code != "rate_limit_exceeded" {
+		t.Errorf("code = %q", e.Error.Code)
+	}
+}
+
+func TestBudget(t *testing.T) {
+	env := newTestEnv(t, true)
+	// Each "hi" request costs $5 (1 prompt + 4 completion tokens at $1).
+	id, secret := createKey(t, env, `{"name":"capped","monthly_budget_usd":8}`)
+
+	for i := range 2 { // $0 → $5 → $10: both allowed, the second overshoots
+		if resp := chat(t, env.srv, secret, hello); resp.StatusCode != http.StatusOK {
+			t.Fatalf("request %d: %d", i, resp.StatusCode)
+		}
+	}
+	resp := chat(t, env.srv, secret, hello)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("over budget: %d", resp.StatusCode)
+	}
+	if e := decode[api.ErrorResponse](t, resp); e.Error.Code != "budget_exceeded" {
+		t.Errorf("code = %q", e.Error.Code)
+	}
+
+	env.flush(t)
+	u := decode[usageView](t, do(t, env.srv, http.MethodGet, "/admin/keys/"+id+"/usage", adminToken, ""))
+	if u.Requests != 2 || u.CostUSD != 10 || u.MonthlyBudgetUSD == nil || *u.MonthlyBudgetUSD != 8 {
+		t.Errorf("usage = %+v", u)
 	}
 }
