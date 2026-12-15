@@ -59,6 +59,13 @@ pricing: [{provider: b, model: x, input: 1, output: 1}]`, `pricing[0]: unknown p
 		{"negative price", `
 providers: [{name: a, type: mock}]
 pricing: [{provider: a, model: x, input: -1, output: 1}]`, "must not be negative"},
+		{"bad fail rate", `providers: [{name: a, type: mock, mock: {fail_rate: 1.5}}]`, "fail_rate must be between 0 and 1"},
+		{"bad sample ratio", `
+providers: [{name: a, type: mock}]
+telemetry: {tracing: {sample_ratio: 2}}`, "sample_ratio must be between 0 and 1"},
+		{"bad metrics path", `
+providers: [{name: a, type: mock}]
+telemetry: {metrics_path: metrics}`, "must start with"},
 		{"unknown field", `
 providers: [{name: a, type: mock, api_key: oops}]`, "field api_key not found"},
 	}

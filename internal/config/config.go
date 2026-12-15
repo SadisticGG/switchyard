@@ -24,6 +24,7 @@ type Config struct {
 	Server    Server     `yaml:"server"`
 	Auth      Auth       `yaml:"auth"`
 	Storage   Storage    `yaml:"storage"`
+	Telemetry Telemetry  `yaml:"telemetry"`
 	Providers []Provider `yaml:"providers"`
 	Models    []Model    `yaml:"models"`
 	Pricing   []Price    `yaml:"pricing"`
@@ -53,6 +54,23 @@ type Storage struct {
 
 	PostgresDSN   string `yaml:"-"`
 	RedisPassword string `yaml:"-"`
+}
+
+// Telemetry configures metrics and tracing.
+type Telemetry struct {
+	// MetricsPath serves Prometheus metrics on the main listener. Default /metrics.
+	MetricsPath string  `yaml:"metrics_path"`
+	Tracing     Tracing `yaml:"tracing"`
+}
+
+// Tracing configures OpenTelemetry trace export over OTLP/HTTP.
+type Tracing struct {
+	Enabled bool `yaml:"enabled"`
+	// Endpoint is the OTLP/HTTP base URL, e.g. http://jaeger:4318.
+	// Empty means the standard OTEL_EXPORTER_OTLP_* environment variables.
+	Endpoint string `yaml:"endpoint"`
+	// SampleRatio is the share of new traces to keep, 0..1. Default 1.
+	SampleRatio *float64 `yaml:"sample_ratio"`
 }
 
 // Price is a model's price in USD per million tokens.
@@ -98,8 +116,12 @@ type Provider struct {
 type MockOptions struct {
 	// Latency is applied before a response and between stream chunks.
 	Latency time.Duration `yaml:"latency"`
+	// Jitter adds a random extra delay in [0, Jitter) to Latency.
+	Jitter time.Duration `yaml:"jitter"`
 	// FailStatus makes every request fail with this HTTP status (0 = never).
 	FailStatus int `yaml:"fail_status"`
+	// FailRate makes a random share of requests (0..1) fail with 503.
+	FailRate float64 `yaml:"fail_rate"`
 }
 
 // Model is a public model alias that clients use in the "model" field.
@@ -165,6 +187,13 @@ func (c *Config) applyDefaults() {
 	if c.Auth.KeyCacheTTL == 0 {
 		c.Auth.KeyCacheTTL = 30 * time.Second
 	}
+	if c.Telemetry.MetricsPath == "" {
+		c.Telemetry.MetricsPath = "/metrics"
+	}
+	if c.Telemetry.Tracing.SampleRatio == nil {
+		one := 1.0
+		c.Telemetry.Tracing.SampleRatio = &one
+	}
 	for i := range c.Providers {
 		p := &c.Providers[i]
 		if p.Timeout == 0 {
@@ -208,6 +237,9 @@ func (c *Config) validate() error {
 		default:
 			errs = append(errs, fmt.Errorf("providers[%d] %q: unknown type %q (want openai, anthropic or mock)", i, p.Name, p.Type))
 		}
+		if p.Mock.FailRate < 0 || p.Mock.FailRate > 1 {
+			errs = append(errs, fmt.Errorf("providers[%d] %q: mock.fail_rate must be between 0 and 1", i, p.Name))
+		}
 	}
 
 	models := make(map[string]bool, len(c.Models))
@@ -231,6 +263,13 @@ func (c *Config) validate() error {
 				errs = append(errs, fmt.Errorf("models[%d] %q targets[%d]: model is required", i, m.Name, j))
 			}
 		}
+	}
+
+	if !strings.HasPrefix(c.Telemetry.MetricsPath, "/") {
+		errs = append(errs, fmt.Errorf("telemetry.metrics_path %q must start with '/'", c.Telemetry.MetricsPath))
+	}
+	if r := *c.Telemetry.Tracing.SampleRatio; r < 0 || r > 1 {
+		errs = append(errs, fmt.Errorf("telemetry.tracing.sample_ratio must be between 0 and 1, got %v", r))
 	}
 
 	prices := make(map[string]bool, len(c.Pricing))
