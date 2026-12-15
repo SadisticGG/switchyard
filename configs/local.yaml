@@ -1,5 +1,6 @@
-# Full local stack: auth, PostgreSQL, Redis. Used by docker-compose.yml.
-# Providers are mocks, so no LLM API keys are needed.
+# Full local stack: auth, PostgreSQL, Redis, metrics and tracing.
+# Used by docker-compose.yml. Providers are mocks, so no LLM API keys are needed;
+# their random latency and failures make the dashboards worth looking at.
 server:
   addr: ":8080"
   log_level: info
@@ -12,26 +13,36 @@ storage:
   postgres_dsn_env: DATABASE_URL
   redis_addr: redis:6379
 
+telemetry:
+  metrics_path: /metrics
+  tracing:
+    enabled: true
+    endpoint: http://jaeger:4318
+    sample_ratio: 1.0
+
 providers:
-  - name: flaky
+  - name: primary          # fast, but fails 20% of the time
     type: mock
-    mock:
-      fail_status: 503
-  - name: steady
+    mock: { latency: 30ms, jitter: 120ms, fail_rate: 0.2 }
+  - name: backup           # slower, reliable
     type: mock
-    mock:
-      latency: 40ms
+    mock: { latency: 60ms, jitter: 200ms, fail_rate: 0.02 }
+  - name: edge             # small local model
+    type: mock
+    mock: { latency: 10ms, jitter: 30ms }
 
 models:
   - name: demo
     targets:
-      - { provider: flaky,  model: mock-large }
-      - { provider: steady, model: mock-small }
+      - { provider: primary, model: mock-large }
+      - { provider: backup,  model: mock-large }
   - name: fast
     targets:
-      - { provider: steady, model: mock-small }
+      - { provider: edge,    model: mock-small }
 
 # USD per 1M tokens. The mock counts words as tokens; prices are inflated
 # so that budgets run out quickly in a demo.
 pricing:
-  - { provider: steady, model: mock-small, input: 1000, output: 2000 }
+  - { provider: primary, model: mock-large, input: 1000, output: 2000 }
+  - { provider: backup,  model: mock-large, input: 1200, output: 2400 }
+  - { provider: edge,    model: mock-small, input: 200,  output: 400 }
