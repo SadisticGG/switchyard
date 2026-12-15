@@ -22,8 +22,45 @@ const (
 // Config is the root of the YAML configuration file.
 type Config struct {
 	Server    Server     `yaml:"server"`
+	Auth      Auth       `yaml:"auth"`
+	Storage   Storage    `yaml:"storage"`
 	Providers []Provider `yaml:"providers"`
 	Models    []Model    `yaml:"models"`
+	Pricing   []Price    `yaml:"pricing"`
+}
+
+// Auth configures virtual API keys.
+type Auth struct {
+	// Enabled requires a gateway key on every /v1 request.
+	Enabled bool `yaml:"enabled"`
+	// AdminTokenEnv names the env var holding the admin API token.
+	// The admin API is disabled when the token is empty.
+	AdminTokenEnv string `yaml:"admin_token_env"`
+	// KeyCacheTTL is how long validated keys are cached in memory.
+	KeyCacheTTL time.Duration `yaml:"key_cache_ttl"`
+
+	AdminToken string `yaml:"-"`
+}
+
+// Storage selects backends. Empty values fall back to in-memory implementations.
+type Storage struct {
+	// PostgresDSNEnv names the env var holding the PostgreSQL connection string.
+	PostgresDSNEnv string `yaml:"postgres_dsn_env"`
+	// RedisAddr is host:port of Redis, used for rate limits and spend counters.
+	RedisAddr string `yaml:"redis_addr"`
+	// RedisPasswordEnv names the env var holding the Redis password, if any.
+	RedisPasswordEnv string `yaml:"redis_password_env"`
+
+	PostgresDSN   string `yaml:"-"`
+	RedisPassword string `yaml:"-"`
+}
+
+// Price is a model's price in USD per million tokens.
+type Price struct {
+	Provider string  `yaml:"provider"`
+	Model    string  `yaml:"model"`
+	Input    float64 `yaml:"input"`
+	Output   float64 `yaml:"output"`
 }
 
 // Server holds HTTP server settings.
@@ -46,6 +83,10 @@ type Provider struct {
 	// DefaultMaxTokens is used when the provider requires max_tokens
 	// (Anthropic) and the client did not send it.
 	DefaultMaxTokens int `yaml:"default_max_tokens"`
+	// DisableStreamUsage stops the gateway from asking OpenAI-compatible
+	// providers for usage in streams (for upstreams that reject stream_options).
+	// Streamed requests to such providers are then not billed.
+	DisableStreamUsage bool `yaml:"disable_stream_usage"`
 	// Mock configures the mock provider.
 	Mock MockOptions `yaml:"mock"`
 
@@ -96,11 +137,19 @@ func Parse(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 	for i := range cfg.Providers {
-		if env := cfg.Providers[i].APIKeyEnv; env != "" {
-			cfg.Providers[i].APIKey = os.Getenv(env)
-		}
+		cfg.Providers[i].APIKey = getenv(cfg.Providers[i].APIKeyEnv)
 	}
+	cfg.Auth.AdminToken = getenv(cfg.Auth.AdminTokenEnv)
+	cfg.Storage.PostgresDSN = getenv(cfg.Storage.PostgresDSNEnv)
+	cfg.Storage.RedisPassword = getenv(cfg.Storage.RedisPasswordEnv)
 	return &cfg, nil
+}
+
+func getenv(name string) string {
+	if name == "" {
+		return ""
+	}
+	return os.Getenv(name)
 }
 
 func (c *Config) applyDefaults() {
@@ -112,6 +161,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Server.ShutdownTimeout == 0 {
 		c.Server.ShutdownTimeout = 15 * time.Second
+	}
+	if c.Auth.KeyCacheTTL == 0 {
+		c.Auth.KeyCacheTTL = 30 * time.Second
 	}
 	for i := range c.Providers {
 		p := &c.Providers[i]
@@ -179,6 +231,22 @@ func (c *Config) validate() error {
 				errs = append(errs, fmt.Errorf("models[%d] %q targets[%d]: model is required", i, m.Name, j))
 			}
 		}
+	}
+
+	prices := make(map[string]bool, len(c.Pricing))
+	for i, p := range c.Pricing {
+		id := p.Provider + "/" + p.Model
+		switch {
+		case !providers[p.Provider]:
+			errs = append(errs, fmt.Errorf("pricing[%d]: unknown provider %q", i, p.Provider))
+		case p.Model == "":
+			errs = append(errs, fmt.Errorf("pricing[%d]: model is required", i))
+		case p.Input < 0 || p.Output < 0:
+			errs = append(errs, fmt.Errorf("pricing[%d] %s: prices must not be negative", i, id))
+		case prices[id]:
+			errs = append(errs, fmt.Errorf("pricing[%d]: duplicate price for %s", i, id))
+		}
+		prices[id] = true
 	}
 	return errors.Join(errs...)
 }

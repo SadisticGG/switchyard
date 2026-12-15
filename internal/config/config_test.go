@@ -53,6 +53,12 @@ models: [{name: m, targets: [{provider: b, model: x}]}]`, `unknown provider "b"`
 		{"no targets", `
 providers: [{name: a, type: mock}]
 models: [{name: m}]`, "at least one target"},
+		{"pricing unknown provider", `
+providers: [{name: a, type: mock}]
+pricing: [{provider: b, model: x, input: 1, output: 1}]`, `pricing[0]: unknown provider "b"`},
+		{"negative price", `
+providers: [{name: a, type: mock}]
+pricing: [{provider: a, model: x, input: -1, output: 1}]`, "must not be negative"},
 		{"unknown field", `
 providers: [{name: a, type: mock, api_key: oops}]`, "field api_key not found"},
 	}
