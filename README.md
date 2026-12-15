@@ -26,9 +26,13 @@ your application and into one small, observable service.
 - **Direct addressing**: `"model": "anthropic/claude-sonnet-5-5"`
 - **Production basics**: structured JSON logs, request IDs, panic recovery, graceful shutdown, distroless image
 - **Lossless pass-through**: fields the gateway doesn't model (tools, `response_format`) still reach OpenAI-compatible upstreams
+- **Virtual API keys**: issue `sy-...` keys per team or app; only SHA-256 hashes are stored
+- **Cost tracking**: token usage and USD cost per request, including streams, from a price table
+- **Budgets and rate limits**: monthly USD caps and requests-per-minute per key, shared across instances via Redis
+- **Per-key model allowlists** and an **admin API** for keys and usage reports
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next: virtual keys, cost tracking, budgets,
-rate limits, Prometheus/OpenTelemetry, semantic caching and an admin UI.
+See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next: Prometheus/OpenTelemetry,
+semantic caching, smart routing and an admin UI.
 
 ## Quick start (no API keys needed)
 
@@ -60,12 +64,50 @@ curl -N localhost:8080/v1/chat/completions \
   -d '{"model":"demo","stream":true,"messages":[{"role":"user","content":"Stream this"}]}'
 ```
 
-With Docker:
+## Full stack: keys, budgets, PostgreSQL, Redis
 
 ```bash
-docker build -t switchyard .
-docker run --rm -p 8080:8080 switchyard
+docker compose up --build
 ```
+
+Create a key with a $5 monthly budget and a 60 requests/minute limit
+(`dev-admin-token` is set in `docker-compose.yml` for local use only):
+
+```bash
+curl -s localhost:8080/admin/keys \
+  -H 'Authorization: Bearer dev-admin-token' \
+  -d '{"name":"my-app","monthly_budget_usd":5,"rpm_limit":60,"allowed_models":["demo","fast"]}'
+```
+
+```json
+{"id":"key_9f2c...","name":"my-app","prefix":"sy-Qm3x7a","secret":"sy-Qm3x7a...","monthly_budget_usd":5,"rpm_limit":60, ...}
+```
+
+The `secret` is shown once. Use it as the API key:
+
+```bash
+curl -s localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer sy-Qm3x7a..." \
+  -d '{"model":"demo","messages":[{"role":"user","content":"Hello!"}]}'
+
+curl -s localhost:8080/admin/keys/key_9f2c.../usage -H 'Authorization: Bearer dev-admin-token'
+# {"requests":1,"prompt_tokens":1,"completion_tokens":4,"cost_usd":0.009,"monthly_budget_usd":5, ...}
+```
+
+| Admin endpoint | |
+|---|---|
+| `POST /admin/keys` | Create a key: `name`, optional `allowed_models`, `monthly_budget_usd`, `rpm_limit` |
+| `GET /admin/keys` | List keys (secrets are never returned) |
+| `GET /admin/keys/{id}` | Get one key |
+| `DELETE /admin/keys/{id}` | Revoke a key |
+| `GET /admin/keys/{id}/usage` | Requests, tokens and cost this month |
+
+| Rejection | Status | `error.code` |
+|---|---|---|
+| No or unknown key | 401 | `missing_api_key` / `invalid_api_key` |
+| Model not in the key's allowlist | 403 | `model_not_allowed` |
+| Over the per-minute limit | 429 + `Retry-After` | `rate_limit_exceeded` |
+| Monthly budget spent | 429 | `budget_exceeded` |
 
 ## Using real providers
 
@@ -77,7 +119,7 @@ go run ./cmd/switchyard -config configs/example.yaml
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://localhost:8080/v1", api_key="unused")
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="sy-...")  # a gateway key, if auth is on
 reply = client.chat.completions.create(
     model="smart",  # an alias: Anthropic first, OpenAI as fallback
     messages=[{"role": "user", "content": "Explain fallback routing in one sentence."}],
@@ -102,9 +144,21 @@ models:
     targets:                     # tried in order
       - { provider: anthropic, model: claude-sonnet-5-5 }
       - { provider: openai,    model: gpt-4o }
+
+auth:
+  enabled: true
+  admin_token_env: SWITCHYARD_ADMIN_TOKEN
+
+storage:                         # omit both for in-memory (dev only)
+  postgres_dsn_env: DATABASE_URL # keys and usage events
+  redis_addr: localhost:6379     # rate limits and spend counters
+
+pricing:                         # USD per 1M tokens
+  - { provider: anthropic, model: claude-sonnet-5-5, input: 3, output: 15 }
 ```
 
-Full examples: [configs/demo.yaml](configs/demo.yaml), [configs/example.yaml](configs/example.yaml).
+Full examples: [configs/demo.yaml](configs/demo.yaml), [configs/example.yaml](configs/example.yaml),
+[configs/local.yaml](configs/local.yaml).
 
 ### Fallback rules
 
@@ -125,7 +179,11 @@ internal/api        OpenAI wire types
 internal/sse        Server-Sent Events reader
 internal/provider   Provider interface + openai, anthropic, mock adapters
 internal/router     alias resolution and fallback
-internal/server     HTTP handlers and middleware
+internal/server     HTTP handlers, auth, limits, admin API
+internal/keys       virtual keys, hashing, lookup cache
+internal/usage      cost calculation, async batched usage recorder
+internal/limits     rate limiter and budgets (in-memory and Redis)
+internal/storage    PostgreSQL store with embedded migrations
 ```
 
 Design notes and trade-offs: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -133,8 +191,10 @@ Design notes and trade-offs: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ## Development
 
 ```bash
-make test    # go test -race ./...
-make lint    # golangci-lint
+make test          # unit tests: go test -race ./...
+make integration   # PostgreSQL + Redis tests in containers (needs Docker)
+make up            # docker compose: gateway + PostgreSQL + Redis
+make lint          # golangci-lint
 make cover   # coverage report
 ```
 

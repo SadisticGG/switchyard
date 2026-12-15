@@ -31,7 +31,19 @@ client ────────────────────────�
 | `internal/sse` | Minimal Server-Sent Events reader |
 | `internal/provider` | `Provider` interface, provider errors, adapters (openai, anthropic, mock) |
 | `internal/router` | Model resolution and ordered fallback |
-| `internal/server` | HTTP handlers, middleware, error mapping |
+| `internal/server` | HTTP handlers, middleware, auth, limit enforcement, admin API |
+| `internal/keys` | Virtual key model, generation and hashing, in-memory store, lookup cache |
+| `internal/usage` | Usage events, pricing, asynchronous batched recorder |
+| `internal/limits` | Rate limiter and monthly budgets, in-memory and Redis implementations |
+| `internal/storage/postgres` | PostgreSQL implementation of the key and usage stores, embedded migrations |
+
+## Request lifecycle (with auth)
+
+```
+request ─▶ request-id ─▶ access log ─▶ recover ─▶ authenticate ─▶ parse
+        ─▶ allowlist ─▶ rate limit (Redis) ─▶ budget (Redis) ─▶ router ─▶ provider
+        ─▶ response ─▶ cost = usage × price ─▶ budget += cost ─▶ recorder ⇢ PostgreSQL (batched)
+```
 
 ## Key decisions
 
@@ -56,4 +68,46 @@ which is worth trying elsewhere.
 a long stream must not be cut off, but a provider that never answers must be.
 
 **Standard library first.** Routing uses Go 1.22+ `http.ServeMux` patterns and logging uses
-`log/slog`. The only dependency in M1 is `gopkg.in/yaml.v3`.
+`log/slog`. Runtime dependencies are only the YAML parser, `pgx` and `go-redis`.
+
+## Keys, usage and limits (M2)
+
+**Hashed keys.** Keys are 192 random bits; only their SHA-256 is stored. A slow password hash
+(bcrypt, argon2) would add latency to every request and buys nothing: there is no low-entropy
+secret to brute-force. Lookups are cached for `key_cache_ttl` (30s). Revocation clears this
+instance's cache immediately; other instances notice within the TTL.
+
+**Money in integers.** Costs are `int64` micro-USD. A price in USD per million tokens is
+numerically micro-USD per token, so the cost is one multiply, and sums never drift the way floats do.
+
+**Usage is written off the request path.** Handlers push events into a buffered channel; a single
+worker writes them in batches with PostgreSQL `COPY`, flushing every second or every 200 events,
+and on shutdown. If the database stalls and the buffer fills, events are dropped and counted,
+never blocking traffic. Shutdown order is: stop HTTP → wait for in-flight requests → flush
+the recorder → close storage.
+
+**Streams are billed too.** The gateway asks OpenAI-compatible upstreams for a final usage chunk
+(`stream_options.include_usage`) and hides it from clients that did not ask for it. Anthropic
+reports usage in `message_start` / `message_delta` events, which the translator accumulates.
+
+**Budgets are soft, by design.** The check happens before a request, the cost is known only after.
+Concurrent in-flight requests can overshoot a budget by their own cost. A hard limit would need
+reservations based on `max_tokens`, which mostly over-reserves; this trade-off is common in
+production gateways.
+
+**Counters in Redis, truth in PostgreSQL.** Spend counters live in Redis (`sy:spend:{key}:{YYYY-MM}`)
+so every instance sees the same number in one round-trip. A missing counter (new month, Redis
+flushed) is rebuilt from `SUM(cost_micros)` in PostgreSQL with `SETNX`, so concurrent instances
+cannot double-initialise it. Increments only apply to existing counters, so nothing is counted twice.
+
+**Rate limits use fixed one-minute windows** (`INCR` + `PEXPIRE` in one Lua script). Simple and
+cheap; the known weakness is a burst of up to 2× the limit around a window boundary. A sliding
+window or GCRA would fix that and is a possible follow-up.
+
+**Fail-open for limits, fail-closed for auth.** If Redis or the database cannot answer a limit or
+budget check, the request proceeds and the error is logged: an accounting outage should not take
+LLM traffic down. If a key cannot be looked up, the request is rejected with 503: serving an
+unidentified caller is not acceptable.
+
+**Migrations are embedded** in the binary and applied at startup inside one transaction, guarded
+by a PostgreSQL advisory lock so several instances can start at once.
