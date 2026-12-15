@@ -191,3 +191,34 @@ func TestAnthropicStreamTruncated(t *testing.T) {
 		t.Errorf("err = %v, want unexpected EOF", err)
 	}
 }
+
+func TestAnthropicStreamUsage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, anthropicStreamBody)
+	}))
+	defer srv.Close()
+	p := NewAnthropic("claude", srv.URL, "key", 100, srv.Client())
+
+	s, err := p.Stream(context.Background(), mustRequest(t, `{"model":"m","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`), "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var last api.ChatChunk
+	for {
+		raw, err := s.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = json.Unmarshal(raw, &last)
+	}
+	if u := s.Usage(); u == nil || u.PromptTokens != 3 || u.CompletionTokens != 2 || u.TotalTokens != 5 {
+		t.Errorf("usage = %+v", s.Usage())
+	}
+	if last.Usage == nil || last.Usage.TotalTokens != 5 {
+		t.Errorf("final chunk usage = %+v, client asked for it", last.Usage)
+	}
+}

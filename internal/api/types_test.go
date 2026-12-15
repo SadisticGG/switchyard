@@ -27,7 +27,7 @@ func TestRawWithModelKeepsUnknownFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := req.RawWithModel("gpt-x")
+	raw, err := req.UpstreamBody("gpt-x", true) // not streaming: include_usage must not be added
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,6 +40,32 @@ func TestRawWithModelKeepsUnknownFields(t *testing.T) {
 	}
 	if _, ok := got["tools"]; !ok {
 		t.Error("tools field was dropped")
+	}
+	if _, ok := got["stream_options"]; ok {
+		t.Error("stream_options added to a non-streaming request")
+	}
+}
+
+func TestUpstreamBodyForcesStreamUsage(t *testing.T) {
+	req, err := ParseChatRequest([]byte(`{"model":"a","stream":true,"stream_options":{"foo":1},"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.WantsUsage() {
+		t.Error("client did not ask for usage")
+	}
+	raw, err := req.UpstreamBody("m", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		StreamOptions map[string]any `json:"stream_options"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.StreamOptions["include_usage"] != true || got.StreamOptions["foo"] != float64(1) {
+		t.Errorf("stream_options = %v", got.StreamOptions)
 	}
 }
 

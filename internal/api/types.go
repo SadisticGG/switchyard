@@ -12,16 +12,27 @@ import (
 // understands. Raw keeps the original body so OpenAI-compatible providers
 // receive every field (tools, response_format, ...) untouched.
 type ChatRequest struct {
-	Model               string    `json:"model"`
-	Messages            []Message `json:"messages"`
-	Stream              bool      `json:"stream,omitempty"`
-	Temperature         *float64  `json:"temperature,omitempty"`
-	TopP                *float64  `json:"top_p,omitempty"`
-	MaxTokens           *int      `json:"max_tokens,omitempty"`
-	MaxCompletionTokens *int      `json:"max_completion_tokens,omitempty"`
-	Stop                Stop      `json:"stop,omitempty"`
+	Model               string         `json:"model"`
+	Messages            []Message      `json:"messages"`
+	Stream              bool           `json:"stream,omitempty"`
+	Temperature         *float64       `json:"temperature,omitempty"`
+	TopP                *float64       `json:"top_p,omitempty"`
+	MaxTokens           *int           `json:"max_tokens,omitempty"`
+	MaxCompletionTokens *int           `json:"max_completion_tokens,omitempty"`
+	Stop                Stop           `json:"stop,omitempty"`
+	StreamOptions       *StreamOptions `json:"stream_options,omitempty"`
 
 	Raw json.RawMessage `json:"-"`
+}
+
+// StreamOptions controls extra data in streaming responses.
+type StreamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
+}
+
+// WantsUsage reports whether the client asked for a usage chunk in the stream.
+func (r *ChatRequest) WantsUsage() bool {
+	return r.StreamOptions != nil && r.StreamOptions.IncludeUsage
 }
 
 // ParseChatRequest decodes and validates a request body.
@@ -40,8 +51,10 @@ func ParseChatRequest(body []byte) (*ChatRequest, error) {
 	return &r, nil
 }
 
-// RawWithModel returns the original request body with "model" replaced.
-func (r *ChatRequest) RawWithModel(model string) ([]byte, error) {
+// UpstreamBody returns the original request body with "model" replaced.
+// If includeUsage is set and the request streams, stream_options.include_usage
+// is forced on so the gateway can account for tokens.
+func (r *ChatRequest) UpstreamBody(model string, includeUsage bool) ([]byte, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(r.Raw, &fields); err != nil {
 		return nil, fmt.Errorf("re-encode request: %w", err)
@@ -51,6 +64,19 @@ func (r *ChatRequest) RawWithModel(model string) ([]byte, error) {
 		return nil, err
 	}
 	fields["model"] = m
+
+	if r.Stream && includeUsage {
+		opts := map[string]json.RawMessage{}
+		if raw, ok := fields["stream_options"]; ok && string(raw) != "null" {
+			if err := json.Unmarshal(raw, &opts); err != nil {
+				return nil, fmt.Errorf("stream_options: %w", err)
+			}
+		}
+		opts["include_usage"] = json.RawMessage("true")
+		if fields["stream_options"], err = json.Marshal(opts); err != nil {
+			return nil, err
+		}
+	}
 	return json.Marshal(fields)
 }
 
