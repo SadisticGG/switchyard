@@ -276,3 +276,46 @@ checks that the lookup still finds the context's entry.
 
 **Field order kept.** Entries are stored as `JSON`, not `JSONB`, which would sort the keys of the
 cached body. (Whitespace is not kept: `encoding/json` compacts embedded raw JSON.)
+
+## Admin console (M6)
+
+```
+browser ──HTML/RSC──▶ web (Next.js server) ──Bearer admin token──▶ gateway /admin/*
+          cookie: sealed session                                       │
+                                                         Reporter ─────┴─▶ PostgreSQL usage_events
+```
+
+**Reports are computed by the store.** `usage.Reporter` (`Total`, `Series`, `Breakdown`, `Events`)
+has two implementations: the in-memory store for tests and demos, and PostgreSQL, where one query
+aggregates each report (`count(*) FILTER`, `percentile_cont ... FILTER (WHERE cache = '')`,
+`date_bin` for buckets). Latency percentiles cover provider-served requests only: cache hits take
+about a millisecond and would make the upstream look faster than it is. Empty buckets are filled
+in Go, so a chart gets a point for every step. Both implementations run the same contract test
+(`internal/usage/usagetest`), the PostgreSQL one against a real database, so they cannot drift.
+
+**A BRIN index on `created_at`.** Usage events are appended in time order, so a block-range index
+of a few kilobytes narrows a time-range scan as well as a btree that would grow with the table and
+slow down every `COPY`. Reports cap the range (93 days), buckets (1,000) and page size (500).
+
+**The request log pages by id, not offset.** `before=<id>` with `ORDER BY id DESC` stays fast deep
+into the table and does not skip or repeat rows when new events arrive between pages.
+
+**The browser never holds the admin token.** The console is a server-rendered Next.js app: pages
+and server actions call the gateway from the Next.js server. At sign-in the token is checked
+against the gateway, then sealed (iron-session, AES-256-GCM) into an `httpOnly`, `SameSite=Strict`
+cookie for 8 hours. A request with no cookie is redirected by `proxy.ts` before rendering; a
+cookie the gateway rejects (token rotated) ends the session. Server actions carry Next.js's origin
+check, and `SameSite=Strict` covers the rest of CSRF.
+
+**Static shell, streamed data.** With Cache Components the layout and navigation are prerendered
+and each page's data streams in under a `<Suspense>` boundary. Anything request-specific (cookies,
+search params, the current time via `io()`) is read inside one, so the build fails if a page
+would accidentally block or freeze request data into the shell.
+
+**URLs are state.** Time range, filters and the log cursor live in search params, so every view
+is a link and the back button works. All times are shown in UTC, matching the gateway's logs,
+and identical whether rendered on the server or in the browser.
+
+**Charts follow a validated palette.** Three series colours tested for colour-vision deficiencies
+in both themes, status colours always paired with an icon and a word, one y-axis per chart, a
+crosshair readout that works with the keyboard, and a table view for every chart.

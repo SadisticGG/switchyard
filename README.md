@@ -34,13 +34,15 @@ your application and into one small, observable service.
 - **Cost tracking**: token usage and USD cost per request, including streams, from a price table
 - **Budgets and rate limits**: monthly USD caps and requests-per-minute per key, shared across instances via Redis
 - **Per-key model allowlists** and an **admin API** for keys and usage reports
+- **Admin console** (Next.js): spend and latency dashboards, key management with budgets,
+  a filterable request log, live provider health and circuit breakers
 - **Observability**: Prometheus metrics (latency, time to first token, fallbacks, tokens, spend),
   OpenTelemetry traces with GenAI attributes, trace IDs in logs, a ready-made Grafana dashboard
 - **Health probes**: `/healthz` (liveness) and `/readyz` (PostgreSQL and Redis reachable)
 - **Response cache**: exact matches in Redis, semantic matches (same question, different words)
   in PostgreSQL with pgvector; streams are cached and replayed; hits are free and the saving is reported
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next: an admin UI and load tests.
+See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next: load tests and a Helm chart.
 
 ## Quick start (no API keys needed)
 
@@ -114,6 +116,31 @@ curl -s localhost:8080/admin/keys/key_9f2c.../usage -H 'Authorization: Bearer de
 | `GET /admin/keys/{id}` | Get one key |
 | `DELETE /admin/keys/{id}` | Revoke a key |
 | `GET /admin/keys/{id}/usage` | Requests, tokens and cost this month |
+| `GET /admin/usage/summary` | Totals for a time range: requests, errors, cache hits, tokens, cost, savings, p50/p95 latency |
+| `GET /admin/usage/series?step=5m` | The same totals per time bucket (step picked automatically if omitted) |
+| `GET /admin/usage/breakdown?by=model` | Totals grouped by `key`, `model` or `provider`, biggest spend first |
+| `GET /admin/requests?limit=50&before=` | Individual requests, newest first, paged by `next_before` |
+| `GET /admin/routing` | Provider health, circuit breakers and per-target latency |
+
+Report endpoints take `since` and `until` (RFC 3339, default the last 24 hours) and the filters
+`key_id`, `model`, `provider`, `cache=hit|miss` and `status=error`.
+
+### Admin console
+
+The stack includes a web console at <http://localhost:3100>; sign in with the admin token
+(`dev-admin-token` locally).
+
+- **Overview**: requests, spend, cache savings, error rate and upstream latency for 1 hour to
+  30 days, with breakdowns by model, provider and key
+- **API keys**: create keys (the secret is shown once), budgets as meters, revoke with confirmation,
+  per-key usage and recent requests
+- **Requests**: every request with status, tokens, cost, latency and who served it; filter by
+  errors, cache, model, key or provider
+- **Routing**: provider health, breaker states and the latency each strategy routes on, refreshed every 5 s
+
+The console never runs in the browser against the gateway: pages are rendered on the server and
+the admin token sits only in an encrypted, `httpOnly` session cookie. See
+[web/](web/) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#admin-console-m6).
 
 | Rejection | Status | `error.code` |
 |---|---|---|
@@ -305,6 +332,7 @@ internal/telemetry  Prometheus metrics, OpenTelemetry tracing setup
 internal/cache      exact and semantic response cache, stream assembly and replay
 internal/embed      embeddings: OpenAI-compatible API, offline mock
 cmd/loadgen         traffic generator for demos and smoke tests
+web/                admin console: Next.js App Router, server-rendered
 ```
 
 Design notes and trade-offs: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -316,7 +344,17 @@ make test          # unit tests: go test -race ./...
 make integration   # PostgreSQL + Redis tests in containers (needs Docker)
 make up            # docker compose: gateway, PostgreSQL, Redis, Prometheus, Grafana, Jaeger
 make lint          # golangci-lint
-make cover   # coverage report
+make cover         # coverage report
+make web           # admin console: lint, types, tests, production build (needs pnpm)
+```
+
+To work on the console against the compose stack, stop its container and run it locally:
+
+```bash
+docker compose stop console
+cd web && pnpm install
+printf 'GATEWAY_URL=http://localhost:8080\nSESSION_SECRET=%s\n' "$(openssl rand -hex 32)" > .env.local
+pnpm dev --port 3100
 ```
 
 ## License
