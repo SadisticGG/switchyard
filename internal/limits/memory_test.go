@@ -36,7 +36,7 @@ func TestMemoryRateLimiter(t *testing.T) {
 func TestMemoryBudget(t *testing.T) {
 	ctx := context.Background()
 	loads := 0
-	b := NewMemoryBudget(func(_ context.Context, keyID string, since time.Time) (int64, error) {
+	b := NewMemoryBudget(func(_ context.Context, _ string, since time.Time) (int64, error) {
 		loads++
 		if since.Day() != 1 || since.Hour() != 0 {
 			t.Errorf("source called with since = %v", since)

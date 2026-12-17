@@ -8,6 +8,11 @@ linters:
     - noctx
     - revive
     - unconvert
+  exclusions:
+    rules:
+      # Tests talk to httptest servers and drop errors of Close on purpose.
+      - path: _test\.go
+        linters: [bodyclose, noctx, errcheck]
 formatters:
   enable:
     - gofmt

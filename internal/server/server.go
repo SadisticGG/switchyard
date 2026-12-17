@@ -308,7 +308,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 		s.record(ctx, rec, target, s.writeRouteError(w, r, err), nil)
 		return
 	}
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	rc := http.NewResponseController(w)
 	setTargetHeaders(w, target)

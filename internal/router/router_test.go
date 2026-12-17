@@ -205,7 +205,7 @@ func TestObserverAndSpans(t *testing.T) {
 	}
 	attrs := map[string]string{}
 	for _, kv := range spans[1].Attributes {
-		attrs[string(kv.Key)] = kv.Value.Emit()
+		attrs[string(kv.Key)] = kv.Value.String()
 	}
 	if attrs["gen_ai.provider.name"] != "b" || attrs["switchyard.model_alias"] != "alias" || attrs["switchyard.attempt"] != "2" {
 		t.Errorf("span attributes = %v", attrs)

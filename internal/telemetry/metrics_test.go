@@ -16,7 +16,7 @@ import (
 	"github.com/SadisticGG/switchyard/internal/provider"
 )
 
-func TestNilMetricsIsSafe(t *testing.T) {
+func TestNilMetricsIsSafe(_ *testing.T) {
 	var m *Metrics
 	m.ObserveHTTP("x", 200, time.Second)
 	m.ObserveAttempt("p", time.Second, nil)

@@ -40,7 +40,7 @@ func (p *OpenAI) Complete(ctx context.Context, req *api.ChatRequest, model strin
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -55,7 +55,7 @@ func (p *OpenAI) Complete(ctx context.Context, req *api.ChatRequest, model strin
 
 // Stream implements Provider.
 func (p *OpenAI) Stream(ctx context.Context, req *api.ChatRequest, model string) (Stream, error) {
-	resp, err := p.do(ctx, req, model)
+	resp, err := p.do(ctx, req, model) //nolint:bodyclose // the stream owns the body and closes it in Close
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +89,7 @@ func (p *OpenAI) do(ctx context.Context, req *api.ChatRequest, model string) (*h
 		return nil, &Error{Provider: p.name, Message: "request failed", Err: err}
 	}
 	if resp.StatusCode/100 != 2 {
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		return nil, errorFromResponse(p.name, resp)
 	}
 	return resp, nil
