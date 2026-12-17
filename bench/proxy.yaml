@@ -1,0 +1,19 @@
+# Benchmark: the gateway as a bare proxy. No auth, storage, cache or tracing;
+# metrics stay on because they are always on in production.
+server:
+  addr: ":8080"
+  log_level: warn          # access logs off: measure the gateway, not stdout
+  debug_addr: ":6060"         # pprof, reachable only inside the bench network
+telemetry:
+  metrics_path: /metrics
+providers:
+  - name: upstream
+    type: openai
+    base_url: http://upstream:9000/v1
+    timeout: 30s
+models:
+  - name: bench
+    targets:
+      - { provider: upstream, model: bench-model }
+pricing:
+  - { provider: upstream, model: bench-model, input: 1, output: 2 }

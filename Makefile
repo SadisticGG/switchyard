@@ -1,4 +1,4 @@
-.PHONY: run test integration cover lint build docker up down web
+.PHONY: run test integration cover lint build docker up down web bench
 
 run:
 	go run ./cmd/switchyard -config configs/demo.yaml
@@ -23,6 +23,11 @@ docker:
 
 web: # admin console checks, as in CI
 	cd web && pnpm install --frozen-lockfile && pnpm lint && pnpm typecheck && pnpm test && pnpm build
+
+bench: # needs Docker; see bench/README.md
+	docker compose -f bench/docker-compose.yml up -d --build --wait
+	bench/run.sh overhead
+	docker compose -f bench/docker-compose.yml down
 
 up: # gateway, console, PostgreSQL, Redis, Prometheus, Grafana, Jaeger
 	docker compose up --build
