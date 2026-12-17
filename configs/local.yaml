@@ -32,12 +32,19 @@ cache:
     embedding: { provider: embedder }
 
 providers:
-  - name: primary          # fast, but fails 20% of the time
+  - name: primary          # fast, fails 20% of the time, and goes down for 45s every 4m
     type: mock
-    mock: { latency: 30ms, jitter: 120ms, fail_rate: 0.2 }
+    mock:
+      latency: 30ms
+      jitter: 120ms
+      fail_rate: 0.2
+      outage: { every: 4m, duration: 45s }
+    circuit_breaker: { failure_threshold: 5, open_timeout: 10s, max_open_timeout: 1m }
+    health_check: { interval: 5s }
   - name: backup           # slower, reliable
     type: mock
     mock: { latency: 60ms, jitter: 200ms, fail_rate: 0.02 }
+    health_check: { interval: 5s }
   - name: edge             # small local model
     type: mock
     mock: { latency: 10ms, jitter: 30ms }
@@ -45,7 +52,18 @@ providers:
     type: mock
 
 models:
-  - name: demo
+  - name: demo             # primary first; retry its random 503s, then fall back
+    retry: { max_attempts: 2, initial_backoff: 50ms }
+    targets:
+      - { provider: primary, model: mock-large, timeout: 5s }
+      - { provider: backup,  model: mock-large, timeout: 10s }
+  - name: balanced         # 3:1 traffic split, e.g. to share rate limits between two accounts
+    strategy: weighted
+    targets:
+      - { provider: primary, model: mock-large, weight: 3 }
+      - { provider: backup,  model: mock-large, weight: 1 }
+  - name: auto             # whichever answers faster lately
+    strategy: latency
     targets:
       - { provider: primary, model: mock-large }
       - { provider: backup,  model: mock-large }

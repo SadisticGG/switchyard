@@ -1,4 +1,5 @@
-# Runs without any API keys. Shows aliases and fallback using mock providers.
+# Runs without any API keys. Shows aliases, fallback, circuit breaking and
+# caching using mock providers.
 #   go run ./cmd/switchyard -config configs/demo.yaml
 server:
   addr: ":8080"
@@ -8,7 +9,12 @@ providers:
   - name: flaky
     type: mock
     mock:
-      fail_status: 503      # always fails -> triggers fallback
+      fail_status: 503      # always fails -> fallback, then its breaker opens
+  - name: blinky
+    type: mock
+    mock:
+      outage: { every: 1m, duration: 20s }  # down for the first 20s of every minute
+    health_check: { interval: 2s }          # taken out of rotation within ~4s
   - name: steady
     type: mock
     mock:
@@ -23,6 +29,11 @@ models:
       - { provider: steady, model: mock-small }
   - name: fast
     targets:
+      - { provider: steady, model: mock-small }
+  - name: resilient
+    retry: { max_attempts: 2 }
+    targets:
+      - { provider: blinky, model: mock-large }
       - { provider: steady, model: mock-small }
 
 # In-memory caches: send the same request twice, or rephrase it slightly
