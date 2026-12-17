@@ -42,7 +42,19 @@ your application and into one small, observable service.
 - **Response cache**: exact matches in Redis, semantic matches (same question, different words)
   in PostgreSQL with pgvector; streams are cached and replayed; hits are free and the saving is reported
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next: load tests and a Helm chart.
+## Performance
+
+Measured with k6 against a fake upstream that answers in exactly 50 ms, with the gateway
+limited to 2 CPUs ([method and full results](bench/README.md)):
+
+| | Added latency p50 | Added latency p99 | Sustained per 2 CPUs |
+|---|---|---|---|
+| Bare proxy | +0.4 ms | +0.3 ms | 6,000+ rps (load generator was the limit) |
+| Full stack: keys, rate limits, budgets, cache, usage, metrics | +1.0 ms | +0.9 ms | 4,000 rps, p99 76 ms |
+
+Streams reach the client 0.5 ms after the upstream sends the first chunk.
+
+See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next.
 
 ## Quick start (no API keys needed)
 
@@ -331,8 +343,11 @@ internal/storage    PostgreSQL store with embedded migrations
 internal/telemetry  Prometheus metrics, OpenTelemetry tracing setup
 internal/cache      exact and semantic response cache, stream assembly and replay
 internal/embed      embeddings: OpenAI-compatible API, offline mock
+internal/redisbatch shared Redis pipelines (natural batching)
 cmd/loadgen         traffic generator for demos and smoke tests
 web/                admin console: Next.js App Router, server-rendered
+bench/              k6 benchmarks and their stand
+deploy/helm/        Helm chart
 ```
 
 Design notes and trade-offs: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -346,7 +361,18 @@ make up            # docker compose: gateway, PostgreSQL, Redis, Prometheus, Gra
 make lint          # golangci-lint
 make cover         # coverage report
 make web           # admin console: lint, types, tests, production build (needs pnpm)
+make bench         # k6 overhead benchmark against the stand in bench/
 ```
+
+## Deploying to Kubernetes
+
+```bash
+helm install switchyard deploy/helm/switchyard -f my-values.yaml
+```
+
+The chart ([deploy/helm/switchyard](deploy/helm/switchyard/README.md)) runs the gateway and the
+console with a restricted security context, graceful rollouts, optional HPA, PodDisruptionBudget,
+ServiceMonitor and Ingress. Tagged releases publish multi-arch images and the chart to GHCR.
 
 To work on the console against the compose stack, stop its container and run it locally:
 

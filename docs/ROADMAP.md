@@ -42,7 +42,7 @@ Each milestone ends with green CI, updated docs and something you can demo.
 - 503 + `Retry-After` when every provider is short-circuited; `GET /admin/routing`
 - Grafana "Resilience" row; race detector and golangci-lint clean
 
-## M6 — Admin console ✅ (current)
+## M6 — Admin console ✅
 - Report API: summary, time series, breakdowns by key / model / provider, paged request log;
   one contract test run against the in-memory and PostgreSQL implementations
 - Next.js console (App Router, Cache Components): overview dashboards, key management with budgets,
@@ -50,9 +50,15 @@ Each milestone ends with green CI, updated docs and something you can demo.
 - Server-side gateway calls only; the admin token lives in an encrypted `httpOnly` session cookie
 - Container image (standalone output), `docker compose` service, CI job (lint, types, tests, build)
 
-## M7 — Proof
-- k6 load tests, benchmark numbers in README (RPS, p99 overhead)
-- Helm chart, public demo deployment
+## M7 — Proof ✅ (current)
+- Benchmark stand: fake upstream with a fixed delay, the gateway as bare proxy and with every
+  feature on, k6 scenarios for overhead, streaming and throughput; numbers in `bench/README.md`
+- Profiling-driven fix: Redis commands batched into shared pipelines (full stack 3,000 → 4,000 rps per 2 CPUs)
+- Optional pprof listener (`server.debug_addr`)
+- Helm chart: gateway and console, restricted security context, graceful rollouts, HPA, PDB,
+  ServiceMonitor, Ingress; linted and schema-validated in CI
+- Release workflow: multi-arch images and the chart published to GHCR on a version tag
+- Next: a public demo deployment
 
 ## Stretch
 - Tool/function calling translation for Anthropic

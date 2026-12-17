@@ -39,6 +39,7 @@ client ────────────────────────�
 | `internal/telemetry` | Prometheus metrics registry and OpenTelemetry tracer setup |
 | `internal/cache` | Request fingerprints, exact and semantic lookups, stream assembly and replay |
 | `internal/embed` | Embedding clients: any OpenAI-compatible `/embeddings` API, plus an offline mock |
+| `internal/redisbatch` | Shared Redis pipelines for limits, budgets and the exact cache (natural batching) |
 
 ## Request lifecycle (with auth)
 
@@ -319,3 +320,26 @@ and identical whether rendered on the server or in the browser.
 **Charts follow a validated palette.** Three series colours tested for colour-vision deficiencies
 in both themes, status colours always paired with an icon and a word, one y-axis per chart, a
 crosshair readout that works with the keyboard, and a table view for every chart.
+
+## Performance (M7)
+
+**Measured, then changed.** The first load test showed the full stack (auth, limits, budgets,
+cache, usage) saturating two CPUs at about 3,000 requests per second while Redis and PostgreSQL
+sat mostly idle. A CPU profile (`server.debug_addr` serves pprof on a private port) put 40% of
+the time in system calls and a quarter in the Redis client: every request made four separate
+round trips (rate limit, cache lookup, cache store, budget increment), each costing about as
+much CPU as the upstream call itself.
+
+**Natural batching for Redis.** `internal/redisbatch` queues commands from all goroutines; a
+worker sends whatever has queued up in one pipeline and hands each caller its own result and
+error. A lone command goes out at once, so idle latency does not change; under load one write
+and one read carry many commands. Callers keep their synchronous API, so rate limits stay exact
+and cache semantics are unchanged. Four workers was the best setting: one worker builds larger
+batches but serialises round trips and falls behind sooner. With it the same two CPUs sustain
+4,000 requests per second with p99 at 76 ms, where before they fell behind (p99 95 ms and
+requests the load generator could not send in time); the saturation point moved from about
+3,000 to between 4,000 and 5,000. Full numbers and method: [bench/README.md](../bench/README.md).
+
+**Where it stops.** Past saturation, latency grows without bound because the gateway accepts
+everything; capacity comes from more replicas (the Helm chart's HPA scales on CPU). Admission
+control that answers 503 early under overload is a possible next step.
