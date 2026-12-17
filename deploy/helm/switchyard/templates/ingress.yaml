@@ -1,0 +1,35 @@
+{{- range $name, $ing := dict "gateway" .Values.ingress "console" (.Values.console.ingress | default dict) }}
+{{- if and $ing.enabled (or (eq $name "gateway") $.Values.console.enabled) }}
+{{- $svc := ternary (include "switchyard.fullname" $) (include "switchyard.consoleName" $) (eq $name "gateway") }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $svc }}
+  labels:
+    {{- include "switchyard.labels" $ | nindent 4 }}
+  {{- with $ing.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $ing.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with $ing.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ $ing.host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $svc }}
+                port:
+                  name: http
+{{- end }}
+{{- end }}

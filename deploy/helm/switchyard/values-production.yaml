@@ -1,0 +1,57 @@
+# Example production values: real providers, auth, PostgreSQL and Redis run
+# outside the chart (managed services or their own charts).
+#   helm install switchyard deploy/helm/switchyard -f deploy/helm/switchyard/values-production.yaml
+replicaCount: 3
+
+config:
+  server: { addr: ":8080", log_level: info, shutdown_timeout: 15s }
+  auth: { enabled: true, admin_token_env: SWITCHYARD_ADMIN_TOKEN }
+  storage:
+    postgres_dsn_env: DATABASE_URL
+    redis_addr: redis-master.data.svc:6379
+    redis_password_env: REDIS_PASSWORD
+  telemetry:
+    metrics_path: /metrics
+    tracing: { enabled: true, endpoint: http://otel-collector.observability.svc:4318, sample_ratio: 0.1 }
+  cache:
+    exact: { enabled: true, ttl: 1h }
+  providers:
+    - name: anthropic
+      type: anthropic
+      api_key_env: ANTHROPIC_API_KEY
+      health_check: { interval: 30s }
+    - name: openai
+      type: openai
+      api_key_env: OPENAI_API_KEY
+      health_check: { interval: 30s }
+  models:
+    - name: smart
+      retry: { max_attempts: 2 }
+      targets:
+        - { provider: anthropic, model: claude-sonnet-5-5, timeout: 60s }
+        - { provider: openai, model: gpt-4o }
+  pricing:
+    - { provider: openai, model: gpt-4o, input: 2.5, output: 10 }
+
+secrets:
+  existingSecret: switchyard-env   # SWITCHYARD_ADMIN_TOKEN, DATABASE_URL, REDIS_PASSWORD, provider keys
+
+autoscaling: { enabled: true, minReplicas: 3, maxReplicas: 20 }
+serviceMonitor: { enabled: true }
+
+ingress:
+  enabled: true
+  className: nginx
+  host: llm.example.com
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"      # stream tokens as they arrive
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+  tls: [{ secretName: llm-tls, hosts: [llm.example.com] }]
+
+console:
+  existingSecret: switchyard-console   # SESSION_SECRET
+  ingress:
+    enabled: true
+    className: nginx
+    host: console.example.com
+    tls: [{ secretName: console-tls, hosts: [console.example.com] }]

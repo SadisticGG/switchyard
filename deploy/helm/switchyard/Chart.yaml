@@ -1,0 +1,11 @@
+apiVersion: v2
+name: switchyard
+description: OpenAI-compatible LLM gateway with routing, caching, budgets and an admin console
+type: application
+version: 0.1.0
+appVersion: "0.7.0"
+home: https://github.com/SadisticGG/switchyard
+sources:
+  - https://github.com/SadisticGG/switchyard
+keywords: [llm, gateway, openai, anthropic, proxy]
+kubeVersion: ">=1.30.0-0"
