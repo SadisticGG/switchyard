@@ -33,9 +33,11 @@ your application and into one small, observable service.
 - **Observability**: Prometheus metrics (latency, time to first token, fallbacks, tokens, spend),
   OpenTelemetry traces with GenAI attributes, trace IDs in logs, a ready-made Grafana dashboard
 - **Health probes**: `/healthz` (liveness) and `/readyz` (PostgreSQL and Redis reachable)
+- **Response cache**: exact matches in Redis, semantic matches (same question, different words)
+  in PostgreSQL with pgvector; streams are cached and replayed; hits are free and the saving is reported
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next: semantic caching,
-smart routing and an admin UI.
+See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next: smart routing,
+an admin UI and load tests.
 
 ## Quick start (no API keys needed)
 
@@ -150,6 +152,46 @@ telemetry:
     sample_ratio: 0.1              # parent-based: incoming sampled traces are always kept
 ```
 
+## Caching
+
+Two layers, checked in order:
+
+| Layer | Matches | Storage |
+|---|---|---|
+| Exact | The same request: model, messages, parameters (field order and `stream` don't matter) | Redis, or memory |
+| Semantic | Same model, parameters, system prompt and history; a **last user message** that means the same | PostgreSQL + pgvector, or memory |
+
+```bash
+go run ./cmd/switchyard -config configs/demo.yaml   # in-memory caches, mock embeddings
+
+ask() { curl -si localhost:8080/v1/chat/completions -d "{\"model\":\"demo\",\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}]}" | grep -i x-switchyard-cache; }
+ask "Explain what an LLM gateway does"          # X-Switchyard-Cache: miss
+ask "Explain what an LLM gateway does"          # X-Switchyard-Cache: exact-hit
+ask "Please explain what an LLM gateway does"   # X-Switchyard-Cache: semantic-hit, Similarity: 0.9144
+ask "Explain what an API gateway does"          # X-Switchyard-Cache: miss (different meaning, 0.86 < 0.9)
+```
+
+- **Per key by default.** A semantic hit returns the answer to someone else's question, so keys don't
+  share entries unless `cache.shared: true`.
+- **Streams too.** A streamed answer is reassembled and cached; a cached answer is replayed as SSE.
+  Answers with tool calls are cached for non-streaming requests only.
+- **Free hits.** A hit costs $0, still counts against the rate limit and is served even when the
+  budget is spent. Usage reports show `cache_hits` and `saved_usd`.
+- **Client control.** `Cache-Control: no-cache` skips the lookup but refreshes the entry;
+  `no-store` bypasses the cache.
+- **Fail-open.** If Redis, PostgreSQL or the embedding API is down, lookups count as misses.
+
+```yaml
+cache:
+  shared: false
+  exact:    { enabled: true, ttl: 1h }
+  semantic:
+    enabled: true
+    ttl: 24h
+    threshold: 0.95       # minimum cosine similarity; watch switchyard_cache_semantic_similarity to tune it
+    embedding: { provider: openai, model: text-embedding-3-small, dimensions: 1536 }
+```
+
 ## Using real providers
 
 ```bash
@@ -226,6 +268,8 @@ internal/usage      cost calculation, async batched usage recorder
 internal/limits     rate limiter and budgets (in-memory and Redis)
 internal/storage    PostgreSQL store with embedded migrations
 internal/telemetry  Prometheus metrics, OpenTelemetry tracing setup
+internal/cache      exact and semantic response cache, stream assembly and replay
+internal/embed      embeddings: OpenAI-compatible API, offline mock
 cmd/loadgen         traffic generator for demos and smoke tests
 ```
 
