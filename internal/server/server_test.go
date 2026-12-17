@@ -208,7 +208,7 @@ func TestChatCompletionStream(t *testing.T) {
 	}
 
 	env.flush(t)
-	events := env.usage.Events()
+	events := env.usage.All()
 	if len(events) != 1 || !events[0].Streamed || events[0].CompletionTokens == 0 {
 		t.Errorf("streamed request not billed: %+v", events)
 	}
@@ -220,7 +220,7 @@ func TestUsageRecordedWithCost(t *testing.T) {
 	chat(t, env.srv, "", `{"model":"down","messages":[{"role":"user","content":"x"}]}`)
 	env.flush(t)
 
-	events := env.usage.Events()
+	events := env.usage.All()
 	if len(events) != 2 {
 		t.Fatalf("events = %+v", events)
 	}

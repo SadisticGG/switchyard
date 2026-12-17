@@ -90,7 +90,7 @@ func TestRecorderBatchesAndFlushesOnClose(t *testing.T) {
 	if err := r.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(store.Events()); got != 7 {
+	if got := len(store.All()); got != 7 {
 		t.Errorf("stored %d events, want 7", got)
 	}
 	if len(store.batches) != 3 || store.batches[0] != 3 || store.batches[2] != 1 {
@@ -110,7 +110,7 @@ func TestRecorderFlushesOnInterval(t *testing.T) {
 
 	r.Record(Event{})
 	deadline := time.Now().Add(2 * time.Second)
-	for len(store.Events()) == 0 {
+	for len(store.All()) == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("event was not flushed by the ticker")
 		}
