@@ -20,6 +20,17 @@ telemetry:
     endpoint: http://jaeger:4318
     sample_ratio: 1.0
 
+# Exact matches in Redis, semantic matches in PostgreSQL (pgvector).
+cache:
+  exact:
+    enabled: true
+    ttl: 1h
+  semantic:
+    enabled: true
+    ttl: 24h
+    threshold: 0.9         # tuned for the mock embedder, see docs/ARCHITECTURE.md
+    embedding: { provider: embedder }
+
 providers:
   - name: primary          # fast, but fails 20% of the time
     type: mock
@@ -30,6 +41,8 @@ providers:
   - name: edge             # small local model
     type: mock
     mock: { latency: 10ms, jitter: 30ms }
+  - name: embedder         # embeddings for the semantic cache
+    type: mock
 
 models:
   - name: demo

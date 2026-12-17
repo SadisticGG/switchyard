@@ -38,3 +38,16 @@ models:
       - { provider: gemini,    model: gemini-2.5-flash }
       - { provider: anthropic, model: claude-haiku-5-5 }
       - { provider: local,     model: llama3.2 }
+
+# Response cache. Exact matches go to Redis (memory without it), semantic
+# matches to PostgreSQL with pgvector (memory without it).
+cache:
+  shared: false              # true lets API keys reuse each other's answers
+  exact:
+    enabled: true
+    ttl: 1h
+  semantic:
+    enabled: false           # costs one embedding call per cache miss
+    ttl: 24h
+    threshold: 0.95
+    embedding: { provider: openai, model: text-embedding-3-small, dimensions: 1536 }

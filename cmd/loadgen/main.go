@@ -32,6 +32,24 @@ var prompts = []string{
 	"Why do circuit breakers matter in distributed systems",
 }
 
+// prompt returns a request text: mostly the fixed prompts, which the exact
+// cache answers after the first time; some rephrased, which only the semantic
+// cache can answer; some with a random suffix, which the exact cache never
+// matches and the semantic cache does or not depending on the threshold.
+func prompt() string {
+	p := prompts[rand.IntN(len(prompts))]
+	switch r := rand.Float64(); {
+	case r < 0.5:
+		return p
+	case r < 0.65:
+		return "Please " + strings.ToLower(p[:1]) + p[1:]
+	case r < 0.8:
+		return strings.ToLower(p) + "?"
+	default:
+		return fmt.Sprintf("%s, case #%d", p, rand.IntN(1_000_000))
+	}
+}
+
 type result struct {
 	status  int
 	latency time.Duration
@@ -102,7 +120,7 @@ func send(ctx context.Context, base, key, model string, stream bool) (result, bo
 	body, _ := json.Marshal(map[string]any{
 		"model":    model,
 		"stream":   stream,
-		"messages": []map[string]string{{"role": "user", "content": prompts[rand.IntN(len(prompts))]}},
+		"messages": []map[string]string{{"role": "user", "content": prompt()}},
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
