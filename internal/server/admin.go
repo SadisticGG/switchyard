@@ -19,6 +19,10 @@ func (s *Server) registerAdmin(mux *http.ServeMux) {
 	mux.Handle("DELETE /admin/keys/{id}", s.requireAdmin(s.handleRevokeKey))
 	mux.Handle("GET /admin/keys/{id}/usage", s.requireAdmin(s.handleKeyUsage))
 	mux.Handle("GET /admin/routing", s.requireAdmin(s.handleRouting))
+	mux.Handle("GET /admin/usage/summary", s.requireAdmin(s.handleUsageSummary))
+	mux.Handle("GET /admin/usage/series", s.requireAdmin(s.handleUsageSeries))
+	mux.Handle("GET /admin/usage/breakdown", s.requireAdmin(s.handleUsageBreakdown))
+	mux.Handle("GET /admin/requests", s.requireAdmin(s.handleRequests))
 }
 
 type createKeyRequest struct {
