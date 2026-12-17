@@ -67,6 +67,15 @@ func (p *OpenAI) Stream(ctx context.Context, req *api.ChatRequest, model string)
 	}, nil
 }
 
+// Ping implements Pinger with GET /models, which costs no tokens.
+func (p *OpenAI) Ping(ctx context.Context) error {
+	h := http.Header{}
+	if p.apiKey != "" {
+		h.Set("Authorization", "Bearer "+p.apiKey)
+	}
+	return ping(ctx, p.client, p.name, p.baseURL+"/models", h)
+}
+
 func (p *OpenAI) do(ctx context.Context, req *api.ChatRequest, model string) (*http.Response, error) {
 	body, err := req.UpstreamBody(model, p.streamUsage)
 	if err != nil {

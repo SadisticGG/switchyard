@@ -42,6 +42,31 @@ type Stream interface {
 	Close() error
 }
 
+// Pinger is implemented by providers that can be health-checked
+// without spending tokens.
+type Pinger interface {
+	Ping(ctx context.Context) error
+}
+
+// ping GETs url and turns a failure into an *Error.
+func ping(ctx context.Context, client *http.Client, provider, url string, header http.Header) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return &Error{Provider: provider, Message: "build request", Err: err}
+	}
+	req.Header = header
+	resp, err := client.Do(req)
+	if err != nil {
+		return &Error{Provider: provider, Message: "health check failed", Err: err}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode/100 != 2 {
+		return errorFromResponse(provider, resp)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	return nil
+}
+
 // Error is a failure reported by, or while talking to, a provider.
 type Error struct {
 	Provider   string
@@ -123,7 +148,9 @@ func New(cfg config.Provider) (Provider, error) {
 	case config.TypeAnthropic:
 		return NewAnthropic(cfg.Name, cfg.BaseURL, cfg.APIKey, cfg.DefaultMaxTokens, client), nil
 	case config.TypeMock:
-		return NewMock(cfg.Name, cfg.Mock.Latency, cfg.Mock.FailStatus).WithChaos(cfg.Mock.Jitter, cfg.Mock.FailRate), nil
+		return NewMock(cfg.Name, cfg.Mock.Latency, cfg.Mock.FailStatus).
+			WithChaos(cfg.Mock.Jitter, cfg.Mock.FailRate).
+			WithOutage(cfg.Mock.Outage.Every, cfg.Mock.Outage.Duration), nil
 	default:
 		return nil, fmt.Errorf("unknown provider type %q", cfg.Type)
 	}

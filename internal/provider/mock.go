@@ -21,6 +21,34 @@ type Mock struct {
 	jitter     time.Duration
 	failStatus int
 	failRate   float64
+
+	outageEvery, outageFor time.Duration
+	start                  time.Time
+	now                    func() time.Time
+}
+
+// WithOutage makes the provider fail everything with 503 for the first
+// duration of every period, counting from creation: a provider that goes
+// down and comes back, to watch breakers and health checks work. It returns p.
+func (p *Mock) WithOutage(every, duration time.Duration) *Mock {
+	p.outageEvery, p.outageFor = every, duration
+	return p
+}
+
+func (p *Mock) inOutage() bool {
+	if p.outageEvery <= 0 || p.outageFor <= 0 {
+		return false
+	}
+	return p.now().Sub(p.start)%p.outageEvery < p.outageFor
+}
+
+// Ping implements Pinger: it fails during a simulated outage or when every
+// request is set to fail.
+func (p *Mock) Ping(context.Context) error {
+	if p.inOutage() || p.failStatus >= 500 {
+		return &Error{Provider: p.name, StatusCode: http.StatusServiceUnavailable, Message: "simulated outage"}
+	}
+	return nil
 }
 
 // WithChaos adds a random extra delay in [0, jitter) to every wait and makes
@@ -40,7 +68,7 @@ func (p *Mock) delay() time.Duration {
 // NewMock returns a mock provider. If failStatus is non-zero every request
 // fails with that status, which is handy for demonstrating fallback.
 func NewMock(name string, latency time.Duration, failStatus int) *Mock {
-	return &Mock{name: name, latency: latency, failStatus: failStatus}
+	return &Mock{name: name, latency: latency, failStatus: failStatus, start: time.Now(), now: time.Now}
 }
 
 // Name implements Provider.
@@ -114,6 +142,8 @@ func (p *Mock) fail() error {
 	switch {
 	case p.failStatus != 0:
 		return &Error{Provider: p.name, StatusCode: p.failStatus, Message: "simulated failure"}
+	case p.inOutage():
+		return &Error{Provider: p.name, StatusCode: http.StatusServiceUnavailable, Message: "simulated outage"}
 	case p.failRate > 0 && rand.Float64() < p.failRate:
 		return &Error{Provider: p.name, StatusCode: http.StatusServiceUnavailable, Message: "simulated random failure"}
 	}

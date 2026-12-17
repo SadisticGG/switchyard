@@ -177,6 +177,14 @@ func (p *Anthropic) Stream(ctx context.Context, req *api.ChatRequest, model stri
 	}, nil
 }
 
+// Ping implements Pinger with GET /v1/models, which costs no tokens.
+func (p *Anthropic) Ping(ctx context.Context) error {
+	h := http.Header{}
+	h.Set("anthropic-version", anthropicVersion)
+	h.Set("x-api-key", p.apiKey)
+	return ping(ctx, p.client, p.name, p.baseURL+"/v1/models", h)
+}
+
 func (p *Anthropic) do(ctx context.Context, req *api.ChatRequest, model string) (*http.Response, error) {
 	ar, err := p.translateRequest(req, model)
 	if err != nil {
