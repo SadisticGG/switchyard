@@ -5,6 +5,7 @@ server:
   addr: ":8080"
   log_level: info
   shutdown_timeout: 15s
+  # debug_addr: "localhost:6060"   # Go profiler (pprof) on its own listener; keep it private
 
 providers:
   - name: openai

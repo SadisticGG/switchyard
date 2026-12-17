@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"strings"
@@ -136,6 +137,10 @@ func run() error {
 		Handler:           server.New(opts),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+	}
+
+	if cfg.Server.DebugAddr != "" {
+		go serveDebug(cfg.Server.DebugAddr, logger)
 	}
 
 	errCh := make(chan error, 1)
@@ -323,5 +328,21 @@ func purgeLoop(ctx context.Context, sc *postgres.SemanticCache, logger *slog.Log
 				logger.Info("semantic cache purged", "rows", n)
 			}
 		}
+	}
+}
+
+// serveDebug exposes the Go profiler on its own listener, away from the
+// public mux, for diagnosing CPU and memory use in a running gateway.
+func serveDebug(addr string, logger *slog.Logger) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	logger.Warn("profiler listening", "addr", addr)
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	if err := srv.ListenAndServe(); err != nil {
+		logger.Error("profiler", "error", err)
 	}
 }
