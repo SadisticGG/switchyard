@@ -66,6 +66,18 @@ telemetry: {tracing: {sample_ratio: 2}}`, "sample_ratio must be between 0 and 1"
 		{"bad metrics path", `
 providers: [{name: a, type: mock}]
 telemetry: {metrics_path: metrics}`, "must start with"},
+		{"semantic cache without provider", `
+providers: [{name: a, type: mock}]
+cache: {semantic: {enabled: true}}`, `unknown provider ""`},
+		{"semantic cache on anthropic", `
+providers: [{name: a, type: anthropic}]
+cache: {semantic: {enabled: true, embedding: {provider: a, model: x, dimensions: 8}}}`, "no embeddings API"},
+		{"semantic cache without dimensions", `
+providers: [{name: a, type: openai}]
+cache: {semantic: {enabled: true, embedding: {provider: a, model: text-embedding-3-small}}}`, "dimensions must be in 1..16000"},
+		{"bad threshold", `
+providers: [{name: a, type: mock}]
+cache: {semantic: {enabled: true, threshold: 1.5, embedding: {provider: a}}}`, "threshold must be in (0, 1]"},
 		{"unknown field", `
 providers: [{name: a, type: mock, api_key: oops}]`, "field api_key not found"},
 	}
@@ -76,5 +88,22 @@ providers: [{name: a, type: mock, api_key: oops}]`, "field api_key not found"},
 				t.Fatalf("err = %v, want it to contain %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestCacheDefaults(t *testing.T) {
+	cfg, err := Parse([]byte(`
+providers: [{name: m, type: mock}]
+cache:
+  exact: {enabled: true}
+  semantic: {enabled: true, embedding: {provider: m}}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := cfg.Cache
+	if c.Shared || c.Exact.TTL != time.Hour || c.Exact.MaxEntries != 10_000 ||
+		c.Semantic.TTL != 24*time.Hour || c.Semantic.Threshold != 0.95 || c.Semantic.Embedding.Dimensions != 256 {
+		t.Errorf("cache defaults = %+v", c)
 	}
 }
