@@ -417,6 +417,14 @@ func (s *Server) writeRouteError(w http.ResponseWriter, r *http.Request, err err
 		writeError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", err.Error())
 		return http.StatusNotFound
 	}
+	var ue *router.UnavailableError
+	if errors.As(err, &ue) {
+		// Nothing was sent upstream: every provider is short-circuited.
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(ue.RetryAfter.Seconds()))))
+		s.Logger.WarnContext(r.Context(), "no available target", "model", ue.Model)
+		writeError(w, http.StatusServiceUnavailable, "upstream_error", "no_available_provider", err.Error())
+		return http.StatusServiceUnavailable
+	}
 
 	var pe *provider.Error
 	if errors.As(err, &pe) {

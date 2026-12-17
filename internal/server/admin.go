@@ -18,6 +18,7 @@ func (s *Server) registerAdmin(mux *http.ServeMux) {
 	mux.Handle("GET /admin/keys/{id}", s.requireAdmin(s.handleGetKey))
 	mux.Handle("DELETE /admin/keys/{id}", s.requireAdmin(s.handleRevokeKey))
 	mux.Handle("GET /admin/keys/{id}/usage", s.requireAdmin(s.handleKeyUsage))
+	mux.Handle("GET /admin/routing", s.requireAdmin(s.handleRouting))
 }
 
 type createKeyRequest struct {
@@ -220,4 +221,9 @@ func (s *Server) lookupKey(w http.ResponseWriter, r *http.Request) (*keys.Key, b
 		return nil, false
 	}
 	return k, true
+}
+
+// handleRouting shows provider health, circuit breakers and how each alias routes.
+func (s *Server) handleRouting(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.Router.Status())
 }
