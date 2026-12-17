@@ -35,9 +35,12 @@ type testEnv struct {
 	active   *sync.WaitGroup // requests still inside a handler
 }
 
-// settle waits for background cache writes.
+// settle waits for background cache writes. A handler may still be storing
+// its stream after the client read [DONE], so wait for the handlers first:
+// Close must not start waiting while a write is being added.
 func (e *testEnv) settle(t *testing.T) {
 	t.Helper()
+	e.active.Wait()
 	if err := e.cache.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}

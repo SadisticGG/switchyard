@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -157,12 +158,25 @@ func (o *recordingObserver) ObserveFallback(model, from string) {
 	o.fallbacks = append(o.fallbacks, model+"<-"+from)
 }
 
+var (
+	exporterOnce sync.Once
+	exporter     *tracetest.InMemoryExporter
+)
+
+// spanExporter installs one in-memory tracer provider for the whole test
+// binary and empties it. The global provider only delegates to the first one
+// ever set, so swapping providers per test would lose spans under -count=N.
+func spanExporter() *tracetest.InMemoryExporter {
+	exporterOnce.Do(func() {
+		exporter = tracetest.NewInMemoryExporter()
+		otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter)))
+	})
+	exporter.Reset()
+	return exporter
+}
+
 func TestObserverAndSpans(t *testing.T) {
-	exporter := tracetest.NewInMemoryExporter()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
-	prev := otel.GetTracerProvider()
-	otel.SetTracerProvider(tp)
-	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+	exporter := spanExporter()
 
 	a := &fakeProvider{name: "a", err: &provider.Error{Provider: "a", StatusCode: 503}}
 	b := &fakeProvider{name: "b"}
