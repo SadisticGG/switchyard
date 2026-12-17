@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/SadisticGG/switchyard/internal/api"
+	"github.com/SadisticGG/switchyard/internal/cache"
 	"github.com/SadisticGG/switchyard/internal/keys"
 	"github.com/SadisticGG/switchyard/internal/limits"
 	"github.com/SadisticGG/switchyard/internal/provider"
@@ -30,7 +31,13 @@ const maxBodyBytes = 10 << 20 // 10 MiB
 const (
 	HeaderProvider = "X-Switchyard-Provider"
 	HeaderModel    = "X-Switchyard-Model"
+	// HeaderCache is exact-hit, semantic-hit, miss or bypass when caching is on.
+	HeaderCache           = "X-Switchyard-Cache"
+	HeaderCacheSimilarity = "X-Switchyard-Cache-Similarity"
 )
+
+// cacheProvider labels time-to-first-token of answers replayed from the cache.
+const cacheProvider = "cache"
 
 // StatusClientClosed is logged when the client disconnects (nginx convention).
 const StatusClientClosed = 499
@@ -51,6 +58,11 @@ type Options struct {
 	Usage    usage.Store     // read side, for admin reports
 	Recorder *usage.Recorder // write side; nil disables usage recording
 	Pricing  usage.Pricing
+
+	// Cache serves repeated requests; nil disables caching.
+	Cache *cache.Cache
+	// CacheShared lets keys share cached answers instead of one cache per key.
+	CacheShared bool
 
 	// Metrics is optional; when set it is served at MetricsPath (default /metrics).
 	Metrics     *telemetry.Metrics
@@ -151,13 +163,31 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	key := keyFrom(r.Context())
-	if key != nil && !s.enforceLimits(w, r, key, req) {
+	if key != nil && !s.enforceAccess(w, r, key, req) {
+		return
+	}
+	rec := pending{key: key, model: req.Model, streamed: req.Stream, start: start}
+
+	// The cache sits after the rate limit (a hit is still a request) and before
+	// the budget check (a hit costs nothing, so it is served even when the
+	// budget is spent).
+	lookup := s.Cache.Lookup(r.Context(), s.cacheScope(key), req, cache.ParseMode(r.Header.Get("Cache-Control")))
+	switch {
+	case lookup != nil && lookup.Hit != nil:
+		s.serveCached(w, r, req, rec, lookup)
+		return
+	case lookup != nil:
+		w.Header().Set(HeaderCache, "miss")
+	case s.Cache != nil:
+		w.Header().Set(HeaderCache, "bypass")
+	}
+
+	if key != nil && !s.enforceBudget(w, r, key) {
 		return
 	}
 
-	rec := pending{key: key, model: req.Model, streamed: req.Stream, start: start}
 	if req.Stream {
-		s.stream(w, r, req, rec)
+		s.stream(w, r, req, rec, lookup)
 		return
 	}
 
@@ -169,15 +199,63 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	setTargetHeaders(w, target)
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(resp.Body)
+	s.Cache.Store(r.Context(), lookup, s.cacheEntry(resp.Body, target, resp.Usage))
 	s.record(r.Context(), rec, target, http.StatusOK, resp.Usage)
 }
 
-// enforceLimits applies the key's model allowlist, rate limit and budget.
+// cacheScope keeps each key's answers to itself unless sharing is enabled.
+func (s *Server) cacheScope(key *keys.Key) string {
+	if s.CacheShared || key == nil {
+		return "global"
+	}
+	return "key:" + key.ID
+}
+
+func (s *Server) cacheEntry(body []byte, t router.Target, u *api.Usage) *cache.Entry {
+	cost, _ := s.Pricing.Cost(t.Provider.Name(), t.Model, u)
+	return &cache.Entry{
+		Body: body, Provider: t.Provider.Name(), Model: t.Model,
+		Usage: u, CostMicros: cost, CreatedAt: s.Now().UTC(),
+	}
+}
+
+// serveCached answers from a cache hit, replaying it as a stream if asked to.
+func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, req *api.ChatRequest, rec pending, l *cache.Lookup) {
+	e := l.Hit
+	h := w.Header()
+	h.Set(HeaderCache, l.Kind+"-hit")
+	if l.Kind == cache.KindSemantic {
+		h.Set(HeaderCacheSimilarity, strconv.FormatFloat(l.Similarity, 'f', 4, 64))
+	}
+	h.Set(HeaderProvider, e.Provider)
+	h.Set(HeaderModel, e.Model)
+	defer s.recordHit(r.Context(), rec, l)
+
+	if !req.Stream {
+		h.Set("Content-Type", "application/json")
+		_, _ = w.Write(e.Body)
+		return
+	}
+	chunks, _ := e.Chunks(req.WantsUsage()) // Lookup only returns replayable hits for streams
+	rc := http.NewResponseController(w)
+	setStreamHeaders(w)
+	w.WriteHeader(http.StatusOK)
+	for i, c := range chunks {
+		if i == 0 {
+			s.Metrics.ObserveTimeToFirstToken(cacheProvider, s.Now().Sub(rec.start))
+		}
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", c)
+	}
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	_ = rc.Flush()
+}
+
+// enforceAccess applies the key's model allowlist and rate limit.
 // It writes the rejection and returns false when the request must not proceed.
 //
 // If Redis or the database is unavailable the request is allowed (fail-open):
 // an outage of the accounting path should not take LLM traffic down with it.
-func (s *Server) enforceLimits(w http.ResponseWriter, r *http.Request, key *keys.Key, req *api.ChatRequest) bool {
+func (s *Server) enforceAccess(w http.ResponseWriter, r *http.Request, key *keys.Key, req *api.ChatRequest) bool {
 	ctx := r.Context()
 	if !key.Allows(req.Model) {
 		s.Metrics.ObserveRejection(telemetry.RejectModelNotAllowed)
@@ -202,7 +280,12 @@ func (s *Server) enforceLimits(w http.ResponseWriter, r *http.Request, key *keys
 			w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(d.Remaining))
 		}
 	}
+	return true
+}
 
+// enforceBudget rejects the request if the key's monthly budget is spent.
+func (s *Server) enforceBudget(w http.ResponseWriter, r *http.Request, key *keys.Key) bool {
+	ctx := r.Context()
 	if key.MonthlyBudgetMicros != nil && s.Budget != nil {
 		spent, err := s.Budget.Spent(ctx, key.ID)
 		switch {
@@ -218,7 +301,7 @@ func (s *Server) enforceLimits(w http.ResponseWriter, r *http.Request, key *keys
 	return true
 }
 
-func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatRequest, rec pending) {
+func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatRequest, rec pending, lookup *cache.Lookup) {
 	ctx := r.Context()
 	stream, target, err := s.Router.Stream(ctx, req)
 	if err != nil {
@@ -229,12 +312,13 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 
 	rc := http.NewResponseController(w)
 	setTargetHeaders(w, target)
-	h := w.Header()
-	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-cache")
-	h.Set("Connection", "keep-alive")
-	h.Set("X-Accel-Buffering", "no") // disable buffering in nginx-like proxies
+	setStreamHeaders(w)
 	w.WriteHeader(http.StatusOK)
+
+	var asm *cache.Assembler // rebuilds the answer so a streamed miss is cached too
+	if lookup != nil {
+		asm = cache.NewAssembler()
+	}
 
 	// Whatever happens, bill what the upstream reported.
 	status := http.StatusOK
@@ -250,6 +334,11 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 		if errors.Is(err, io.EOF) {
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 			_ = rc.Flush()
+			if asm != nil {
+				if body, ok := asm.Result(stream.Usage()); ok {
+					s.Cache.Store(ctx, lookup, s.cacheEntry(body, target, stream.Usage()))
+				}
+			}
 			return
 		}
 		if err != nil {
@@ -266,6 +355,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
 			_ = rc.Flush()
 			return
+		}
+		if asm != nil {
+			asm.Add(chunk)
 		}
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", chunk); err != nil {
 			status = StatusClientClosed
@@ -289,14 +381,7 @@ type pending struct {
 // record computes the cost of a finished request, charges the key's budget
 // and queues a usage event.
 func (s *Server) record(ctx context.Context, p pending, t router.Target, status int, u *api.Usage) {
-	ev := usage.Event{
-		RequestID: RequestIDFrom(ctx),
-		Model:     p.model,
-		Status:    status,
-		Latency:   s.Now().Sub(p.start),
-		Streamed:  p.streamed,
-		CreatedAt: p.start.UTC(),
-	}
+	ev := s.event(ctx, p, status)
 	if t.Provider != nil {
 		ev.Provider, ev.UpstreamModel = t.Provider.Name(), t.Model
 	}
@@ -310,7 +395,6 @@ func (s *Server) record(ctx context.Context, p pending, t router.Target, status 
 		s.Metrics.ObserveUsage(ev.Provider, ev.UpstreamModel, ev.PromptTokens, ev.CompletionTokens, cost)
 	}
 	if p.key != nil {
-		ev.KeyID = p.key.ID
 		if ev.CostMicros > 0 && s.Budget != nil {
 			// The client may be gone; still charge the key.
 			if err := s.Budget.Add(context.WithoutCancel(ctx), p.key.ID, ev.CostMicros); err != nil {
@@ -352,6 +436,45 @@ func (s *Server) writeRouteError(w http.ResponseWriter, r *http.Request, err err
 	s.Logger.ErrorContext(r.Context(), "unexpected error", "error", err)
 	writeError(w, http.StatusInternalServerError, "server_error", "", "internal error")
 	return http.StatusInternalServerError
+}
+
+// recordHit queues the usage event of a request served from the cache.
+// The key is not charged; the event carries what the hit saved.
+func (s *Server) recordHit(ctx context.Context, p pending, l *cache.Lookup) {
+	e := l.Hit
+	ev := s.event(ctx, p, http.StatusOK)
+	ev.Provider, ev.UpstreamModel = e.Provider, e.Model
+	if e.Usage != nil {
+		ev.PromptTokens, ev.CompletionTokens = e.Usage.PromptTokens, e.Usage.CompletionTokens
+	}
+	ev.Cache, ev.SavedMicros = l.Kind, e.CostMicros
+	s.Metrics.ObserveCacheSaving(l.Kind, e.CostMicros)
+	if s.Recorder != nil {
+		s.Recorder.Record(ev)
+	}
+}
+
+func (s *Server) event(ctx context.Context, p pending, status int) usage.Event {
+	ev := usage.Event{
+		RequestID: RequestIDFrom(ctx),
+		Model:     p.model,
+		Status:    status,
+		Latency:   s.Now().Sub(p.start),
+		Streamed:  p.streamed,
+		CreatedAt: p.start.UTC(),
+	}
+	if p.key != nil {
+		ev.KeyID = p.key.ID
+	}
+	return ev
+}
+
+func setStreamHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no") // disable buffering in nginx-like proxies
 }
 
 func setTargetHeaders(w http.ResponseWriter, t router.Target) {

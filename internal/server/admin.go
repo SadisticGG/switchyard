@@ -171,6 +171,8 @@ type usageView struct {
 	PromptTokens     int64     `json:"prompt_tokens"`
 	CompletionTokens int64     `json:"completion_tokens"`
 	CostUSD          float64   `json:"cost_usd"`
+	CacheHits        int64     `json:"cache_hits"`
+	SavedUSD         float64   `json:"saved_usd"` // what cache hits would have cost
 	MonthlyBudgetUSD *float64  `json:"monthly_budget_usd"`
 }
 
@@ -199,6 +201,8 @@ func (s *Server) handleKeyUsage(w http.ResponseWriter, r *http.Request) {
 		PromptTokens:     sum.PromptTokens,
 		CompletionTokens: sum.CompletionTokens,
 		CostUSD:          usage.MicrosToUSD(sum.CostMicros),
+		CacheHits:        sum.CacheHits,
+		SavedUSD:         usage.MicrosToUSD(sum.SavedMicros),
 		MonthlyBudgetUSD: viewOf(k).MonthlyBudgetUSD,
 	})
 }

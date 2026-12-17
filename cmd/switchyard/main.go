@@ -10,12 +10,15 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/SadisticGG/switchyard/internal/cache"
 	"github.com/SadisticGG/switchyard/internal/config"
+	"github.com/SadisticGG/switchyard/internal/embed"
 	"github.com/SadisticGG/switchyard/internal/keys"
 	"github.com/SadisticGG/switchyard/internal/limits"
 	"github.com/SadisticGG/switchyard/internal/provider"
@@ -80,6 +83,11 @@ func run() error {
 	}
 	defer st.close()
 
+	respCache, err := buildCache(ctx, cfg, st, metrics, logger)
+	if err != nil {
+		return err
+	}
+
 	recorder := usage.NewRecorder(st.usage, logger, usage.RecorderOptions{})
 	metrics.RegisterCounterFunc("usage_events_dropped_total",
 		"Usage events dropped because the write buffer was full.",
@@ -92,6 +100,8 @@ func run() error {
 		Budget:      st.budget,
 		Usage:       st.usage,
 		Recorder:    recorder,
+		Cache:       respCache,
+		CacheShared: cfg.Cache.Shared,
 		Pricing:     usage.NewPricing(cfg.Pricing),
 		Metrics:     metrics,
 		MetricsPath: cfg.Telemetry.MetricsPath,
@@ -137,6 +147,9 @@ func run() error {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Error("http shutdown", "error", err)
 	}
+	if err := respCache.Close(shutdownCtx); err != nil {
+		logger.Error("finish cache writes", "error", err)
+	}
 	if err := recorder.Close(shutdownCtx); err != nil {
 		logger.Error("flush usage events", "error", err)
 	}
@@ -174,6 +187,8 @@ type storage struct {
 	closers []func()
 	// readyChecks ping the external dependencies for /readyz.
 	readyChecks map[string]func(context.Context) error
+	db          *postgres.DB  // nil without PostgreSQL
+	redis       *redis.Client // nil without Redis
 }
 
 func (s *storage) close() {
@@ -192,7 +207,7 @@ func openStorage(ctx context.Context, cfg *config.Config, logger *slog.Logger) (
 		if err != nil {
 			return nil, err
 		}
-		st.keys, st.usage = db, db
+		st.keys, st.usage, st.db = db, db, db
 		st.closers = append(st.closers, db.Close)
 		st.readyChecks["postgres"] = db.Ping
 		logger.Info("storage: postgres")
@@ -217,6 +232,7 @@ func openStorage(ctx context.Context, cfg *config.Config, logger *slog.Logger) (
 		st.limiter = limits.NewRedisRateLimiter(client)
 		st.budget = limits.NewRedisBudget(client, spendSource)
 		st.closers = append(st.closers, func() { _ = client.Close() })
+		st.redis = client
 		st.readyChecks["redis"] = func(ctx context.Context) error { return client.Ping(ctx).Err() }
 		logger.Info("limits: redis", "addr", cfg.Storage.RedisAddr)
 	} else {
@@ -225,4 +241,74 @@ func openStorage(ctx context.Context, cfg *config.Config, logger *slog.Logger) (
 		logger.Info("limits: in-memory (per instance)")
 	}
 	return st, nil
+}
+
+// buildCache wires the response cache: Redis (or memory) for exact matches,
+// pgvector (or memory) for semantic ones. It returns nil when caching is off.
+func buildCache(ctx context.Context, cfg *config.Config, st *storage, metrics *telemetry.Metrics, logger *slog.Logger) (*cache.Cache, error) {
+	cc := cfg.Cache
+	o := cache.Options{
+		ExactTTL: cc.Exact.TTL, SemanticTTL: cc.Semantic.TTL, Threshold: cc.Semantic.Threshold,
+		Observer: metrics, Logger: logger,
+	}
+	if cc.Exact.Enabled {
+		if st.redis != nil {
+			o.Exact = cache.NewRedisExact(st.redis)
+		} else {
+			o.Exact = cache.NewMemoryExact(cc.Exact.MaxEntries)
+		}
+		logger.Info("cache: exact", "backend", backend(st.redis != nil, "redis"), "ttl", cc.Exact.TTL.String())
+	}
+	if cc.Semantic.Enabled {
+		var p config.Provider
+		for _, pc := range cfg.Providers {
+			if pc.Name == cc.Semantic.Embedding.Provider {
+				p = pc
+			}
+		}
+		emb, err := embed.New(p, cc.Semantic.Embedding)
+		if err != nil {
+			return nil, err
+		}
+		o.Embedder = emb
+		if st.db != nil {
+			sc, err := st.db.SemanticCache(ctx, cc.Semantic.Embedding.Dimensions)
+			if err != nil {
+				return nil, err
+			}
+			o.Semantic = sc
+			go purgeLoop(ctx, sc, logger)
+		} else {
+			o.Semantic = cache.NewMemorySemantic(1000)
+		}
+		logger.Info("cache: semantic", "backend", backend(st.db != nil, "pgvector"),
+			"embedding", strings.TrimSuffix(p.Name+"/"+cc.Semantic.Embedding.Model, "/"), "dimensions", cc.Semantic.Embedding.Dimensions,
+			"threshold", cc.Semantic.Threshold, "ttl", cc.Semantic.TTL.String(), "shared", cc.Shared)
+	}
+	return cache.New(o), nil
+}
+
+func backend(external bool, name string) string {
+	if external {
+		return name
+	}
+	return "memory"
+}
+
+// purgeLoop deletes expired semantic cache rows until ctx ends.
+func purgeLoop(ctx context.Context, sc *postgres.SemanticCache, logger *slog.Logger) {
+	t := time.NewTicker(10 * time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if n, err := sc.Purge(ctx); err != nil {
+				logger.Warn("semantic cache purge", "error", err)
+			} else if n > 0 {
+				logger.Info("semantic cache purged", "rows", n)
+			}
+		}
+	}
 }
