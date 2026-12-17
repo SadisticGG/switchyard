@@ -21,7 +21,11 @@ your application and into one small, observable service.
 
 - **OpenAI-compatible API**: `POST /v1/chat/completions`, `GET /v1/models`, works with existing SDKs
 - **Multiple providers**: OpenAI-compatible (OpenAI, Gemini, Ollama, vLLM, OpenRouter), Anthropic, mock
-- **Model aliases with fallback**: `smart → [claude, gpt]`; retries the next target on 429, 5xx and network errors
+- **Model aliases with fallback**: `smart → [claude, gpt]`; moves to the next target on 429, 5xx, timeouts and network errors
+- **Resilience**: circuit breaker per provider model, background health checks, retries with jittered
+  backoff, per-target timeouts; when every provider is down the gateway answers 503 with `Retry-After`
+  at once instead of making clients wait
+- **Routing strategies**: ordered fallback, weighted traffic split, or lowest recent latency
 - **Streaming**: SSE pass-through, plus live Anthropic → OpenAI stream translation
 - **Direct addressing**: `"model": "anthropic/claude-sonnet-5-5"`
 - **Production basics**: structured JSON logs, request IDs, panic recovery, graceful shutdown, distroless image
@@ -36,8 +40,7 @@ your application and into one small, observable service.
 - **Response cache**: exact matches in Redis, semantic matches (same question, different words)
   in PostgreSQL with pgvector; streams are cached and replayed; hits are free and the saving is reported
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next: smart routing,
-an admin UI and load tests.
+See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next: an admin UI and load tests.
 
 ## Quick start (no API keys needed)
 
@@ -60,6 +63,11 @@ X-Switchyard-Model: mock-small
 ...
 {"id":"mock-mock-small","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"[steady] You said: Hello!"}, ...}]}
 ```
+
+After five failures `flaky`'s circuit breaker opens and requests go straight to `steady`, without
+the failed hop. The `resilient` alias points at `blinky`, which is down for the first 20 seconds of
+every minute: its health check takes it out of rotation within seconds and puts it back afterwards
+(watch the logs).
 
 Streaming:
 
@@ -138,6 +146,10 @@ go run ./cmd/loadgen -key sy-Qm3x7a... -duration 5m -concurrency 8
 | `switchyard_time_to_first_token_seconds` | provider | Streaming: request start to the first chunk sent |
 | `switchyard_upstream_attempts_total` | provider, outcome | success, retryable_error, error, canceled |
 | `switchyard_fallbacks_total` | model, from_provider | A target failed and the next one was tried |
+| `switchyard_upstream_retries_total` | provider | Another attempt on the same target after a transient failure |
+| `switchyard_upstream_skips_total` | provider, reason | Target passed over without a call: circuit_open, unhealthy |
+| `switchyard_circuit_breaker_state` | provider, model, state | 1 for the breaker's current state: closed, half_open, open |
+| `switchyard_provider_healthy` | provider | 1 while the provider passes its health checks |
 | `switchyard_tokens_total` | provider, model, type | Prompt and completion tokens |
 | `switchyard_cost_usd_total` | provider, model | Spend from the price table |
 | `switchyard_rejections_total` | reason | unauthorized, model_not_allowed, rate_limited, budget_exceeded |
@@ -222,11 +234,19 @@ providers:
     type: openai
     api_key_env: OPENAI_API_KEY
 
+    circuit_breaker:             # per provider model; defaults shown
+      failure_threshold: 5       # consecutive 429/5xx/timeouts that open it
+      open_timeout: 30s          # then one probe; a failed probe doubles the pause
+      max_open_timeout: 5m
+    health_check: { interval: 15s }  # GET /models in the background; off by default
+
 models:
   - name: smart                  # what clients put in "model"
-    targets:                     # tried in order
-      - { provider: anthropic, model: claude-sonnet-5-5 }
-      - { provider: openai,    model: gpt-4o }
+    strategy: fallback           # fallback (config order) | weighted | latency
+    retry: { max_attempts: 2, initial_backoff: 100ms, max_backoff: 2s }  # per target
+    targets:
+      - { provider: anthropic, model: claude-sonnet-5-5, timeout: 60s }
+      - { provider: openai,    model: gpt-4o, weight: 1 }
 
 auth:
   enabled: true
@@ -243,15 +263,29 @@ pricing:                         # USD per 1M tokens
 Full examples: [configs/demo.yaml](configs/demo.yaml), [configs/example.yaml](configs/example.yaml),
 [configs/local.yaml](configs/local.yaml).
 
-### Fallback rules
+### Routing rules
 
-| Upstream result | Behaviour |
-|---|---|
-| 2xx | Returned to the client |
-| 408, 429, 5xx, network error | Next target is tried |
-| Request the provider can't represent (e.g. images → text-only translator) | Next target is tried |
-| Other 4xx | Returned immediately, the request itself is wrong |
-| Stream already started | No switching; the error is sent in-stream |
+| Upstream result | Retry same target | Next target | Counts against breaker |
+|---|---|---|---|
+| 2xx | | | resets it |
+| 408, 5xx, network error, target timeout | yes, up to `retry.max_attempts` | yes | yes |
+| 429 | no: it means slow down | yes | yes |
+| Request the provider can't represent (e.g. images → text-only translator) | no | yes | no |
+| Other 4xx | no | no: the request itself is wrong | no |
+| Client disconnected | no | no | no |
+| Stream already started | no switching; the error is sent in-stream | | yes |
+
+Targets whose breaker is open or whose health check failed are skipped without a call. If that
+leaves nothing, the answer is `503` with `Retry-After`; if health checks rule out every target,
+they are ignored (it is likelier the checks are wrong than every provider). The admin API shows the
+current state:
+
+```bash
+curl -s localhost:8080/admin/routing -H "Authorization: Bearer $SWITCHYARD_ADMIN_TOKEN"
+# {"providers":[{"name":"primary","healthy":false,"last_error":"primary: status 503: ...",
+#   "breakers":[{"model":"mock-large","state":"open","consecutive_failures":0,"open_until":"..."}]}, ...],
+#  "models":[{"name":"auto","strategy":"latency","targets":[{"provider":"backup","latency_ms":212.4, ...}]}]}
+```
 
 ## Architecture
 
@@ -261,7 +295,7 @@ internal/config     YAML loading and validation
 internal/api        OpenAI wire types
 internal/sse        Server-Sent Events reader
 internal/provider   Provider interface + openai, anthropic, mock adapters
-internal/router     alias resolution and fallback
+internal/router     alias resolution, strategies, retries, circuit breakers, health checks
 internal/server     HTTP handlers, auth, limits, admin API
 internal/keys       virtual keys, hashing, lookup cache
 internal/usage      cost calculation, async batched usage recorder
