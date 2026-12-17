@@ -24,6 +24,10 @@ type Event struct {
 	Latency          time.Duration
 	Streamed         bool
 	CreatedAt        time.Time
+	// Cache is "exact" or "semantic" when the answer came from the cache.
+	// Such requests cost nothing; SavedMicros is what they would have cost.
+	Cache       string
+	SavedMicros int64
 }
 
 // Summary aggregates events.
@@ -32,6 +36,8 @@ type Summary struct {
 	PromptTokens     int64
 	CompletionTokens int64
 	CostMicros       int64
+	CacheHits        int64
+	SavedMicros      int64
 }
 
 // Store persists events and answers aggregate queries.
