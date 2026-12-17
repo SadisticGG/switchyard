@@ -32,7 +32,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Integration tests
-        run: go test -race -tags=integration ./internal/storage/... ./internal/limits/... ./internal/cache/...
+        run: go test -race -tags=integration ./internal/storage/... ./internal/limits/... ./internal/cache/... ./internal/redisbatch/...
 
   lint:
     runs-on: ubuntu-latest

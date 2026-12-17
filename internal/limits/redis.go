@@ -7,27 +7,32 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/SadisticGG/switchyard/internal/redisbatch"
 )
 
 // RedisRateLimiter is a fixed-window limiter shared by all gateway instances.
 // The increment and the expiry are set atomically in one Lua script.
+// Commands go through a redisbatch.Doer, so concurrent requests share
+// pipelines. Scripts are sent with EVAL, which works inside a pipeline;
+// Redis caches the compiled script by its hash.
 type RedisRateLimiter struct {
-	client redis.Cmdable
-	now    func() time.Time
+	redis redisbatch.Doer
+	now   func() time.Time
 }
 
 // NewRedisRateLimiter returns a RedisRateLimiter.
-func NewRedisRateLimiter(client redis.Cmdable) *RedisRateLimiter {
-	return &RedisRateLimiter{client: client, now: time.Now}
+func NewRedisRateLimiter(r redisbatch.Doer) *RedisRateLimiter {
+	return &RedisRateLimiter{redis: r, now: time.Now}
 }
 
-var rateScript = redis.NewScript(`
+const rateScript = `
 local n = redis.call('INCR', KEYS[1])
 if n == 1 then
   redis.call('PEXPIRE', KEYS[1], ARGV[1])
 end
 return n
-`)
+`
 
 // Allow implements RateLimiter.
 func (l *RedisRateLimiter) Allow(ctx context.Context, keyID string, perMinute int) (Decision, error) {
@@ -35,7 +40,15 @@ func (l *RedisRateLimiter) Allow(ctx context.Context, keyID string, perMinute in
 	start := now.Truncate(time.Minute)
 	key := fmt.Sprintf("sy:rl:%s:%d", keyID, start.Unix())
 	// The key only has to outlive its window; two minutes covers clock skew.
-	count, err := rateScript.Run(ctx, l.client, []string{key}, (2 * time.Minute).Milliseconds()).Int64()
+	var cmd *redis.Cmd
+	err := l.redis.Do(ctx, func(p redis.Pipeliner) redis.Cmder {
+		cmd = p.Eval(ctx, rateScript, []string{key}, (2 * time.Minute).Milliseconds())
+		return cmd
+	})
+	if err != nil {
+		return Decision{}, fmt.Errorf("rate limit: %w", err)
+	}
+	count, err := cmd.Int64()
 	if err != nil {
 		return Decision{}, fmt.Errorf("rate limit: %w", err)
 	}
@@ -48,14 +61,26 @@ func (l *RedisRateLimiter) Allow(ctx context.Context, keyID string, perMinute in
 // RedisBudget keeps monthly spend counters in Redis, shared by all instances.
 // Counters are initialised from the SpendSource on first use each month.
 type RedisBudget struct {
-	client redis.Cmdable
+	redis  redisbatch.Doer
 	source SpendSource
 	now    func() time.Time
 }
 
 // NewRedisBudget returns a RedisBudget.
-func NewRedisBudget(client redis.Cmdable, source SpendSource) *RedisBudget {
-	return &RedisBudget{client: client, source: source, now: time.Now}
+func NewRedisBudget(r redisbatch.Doer, source SpendSource) *RedisBudget {
+	return &RedisBudget{redis: r, source: source, now: time.Now}
+}
+
+// get reads an integer counter; redis.Nil means it does not exist.
+func (b *RedisBudget) get(ctx context.Context, key string) (int64, error) {
+	var cmd *redis.StringCmd
+	if err := b.redis.Do(ctx, func(p redis.Pipeliner) redis.Cmder {
+		cmd = p.Get(ctx, key)
+		return cmd
+	}); err != nil {
+		return 0, err
+	}
+	return cmd.Int64()
 }
 
 // Counters outlive their month a little so late reads still work.
@@ -70,7 +95,7 @@ func (b *RedisBudget) Spent(ctx context.Context, keyID string) (int64, error) {
 	now := b.now()
 	key := b.key(keyID, now)
 
-	v, err := b.client.Get(ctx, key).Int64()
+	v, err := b.get(ctx, key)
 	if err == nil {
 		return v, nil
 	}
@@ -83,27 +108,33 @@ func (b *RedisBudget) Spent(ctx context.Context, keyID string) (int64, error) {
 		return 0, err
 	}
 	// SETNX: if another instance initialised it first, keep theirs.
-	set, err := b.client.SetNX(ctx, key, v, spendTTL).Result()
-	if err != nil {
+	var setnx *redis.BoolCmd
+	if err := b.redis.Do(ctx, func(p redis.Pipeliner) redis.Cmder {
+		setnx = p.SetNX(ctx, key, v, spendTTL)
+		return setnx
+	}); err != nil {
 		return 0, fmt.Errorf("budget: %w", err)
 	}
-	if !set {
-		return b.client.Get(ctx, key).Int64()
+	if !setnx.Val() {
+		return b.get(ctx, key)
 	}
 	return v, nil
 }
 
-var addScript = redis.NewScript(`
+const addScript = `
 if redis.call('EXISTS', KEYS[1]) == 1 then
   return redis.call('INCRBY', KEYS[1], ARGV[1])
 end
 return -1
-`)
+`
 
 // Add implements Budget. Like MemoryBudget, it only increments counters that
 // exist; a missing counter is initialised from durable storage on next read.
 func (b *RedisBudget) Add(ctx context.Context, keyID string, micros int64) error {
-	if err := addScript.Run(ctx, b.client, []string{b.key(keyID, b.now())}, micros).Err(); err != nil {
+	key := b.key(keyID, b.now())
+	if err := b.redis.Do(ctx, func(p redis.Pipeliner) redis.Cmder {
+		return p.Eval(ctx, addScript, []string{key}, micros)
+	}); err != nil {
 		return fmt.Errorf("budget: %w", err)
 	}
 	return nil

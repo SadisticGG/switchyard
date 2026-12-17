@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/SadisticGG/switchyard/internal/redisbatch"
 )
 
 // ExactStore maps exact keys to entries.
@@ -33,23 +35,28 @@ type SemanticStore interface {
 // Expiry is Redis's job (SET ... EX); configure maxmemory-policy allkeys-lru
 // or volatile-lru to bound memory.
 type RedisExact struct {
-	client redis.UniversalClient
+	redis redisbatch.Doer
 }
 
-// NewRedisExact returns an ExactStore on client.
-func NewRedisExact(client redis.UniversalClient) *RedisExact { return &RedisExact{client: client} }
+// NewRedisExact returns an ExactStore whose commands go through r.
+func NewRedisExact(r redisbatch.Doer) *RedisExact { return &RedisExact{redis: r} }
 
 func redisKey(key string) string { return "sy:cache:" + key }
 
 // Get implements ExactStore.
 func (s *RedisExact) Get(ctx context.Context, key string) (*Entry, error) {
-	b, err := s.client.Get(ctx, redisKey(key)).Bytes()
+	var cmd *redis.StringCmd
+	err := s.redis.Do(ctx, func(p redis.Pipeliner) redis.Cmder {
+		cmd = p.Get(ctx, redisKey(key))
+		return cmd
+	})
 	if errors.Is(err, redis.Nil) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("cache get: %w", err)
 	}
+	b, _ := cmd.Bytes()
 	var e Entry
 	if err := json.Unmarshal(b, &e); err != nil {
 		return nil, fmt.Errorf("cache get: %w", err)
@@ -63,7 +70,9 @@ func (s *RedisExact) Set(ctx context.Context, key string, e *Entry, ttl time.Dur
 	if err != nil {
 		return err
 	}
-	if err := s.client.Set(ctx, redisKey(key), b, ttl).Err(); err != nil {
+	if err := s.redis.Do(ctx, func(p redis.Pipeliner) redis.Cmder {
+		return p.Set(ctx, redisKey(key), b, ttl)
+	}); err != nil {
 		return fmt.Errorf("cache set: %w", err)
 	}
 	return nil
