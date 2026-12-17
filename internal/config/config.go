@@ -19,6 +19,16 @@ const (
 	TypeMock      = "mock"
 )
 
+// Routing strategies for a model alias.
+const (
+	// StrategyFallback tries targets in the configured order.
+	StrategyFallback = "fallback"
+	// StrategyWeighted spreads traffic by target weight; the rest are fallbacks.
+	StrategyWeighted = "weighted"
+	// StrategyLatency prefers the target with the lowest recent latency.
+	StrategyLatency = "latency"
+)
+
 // Config is the root of the YAML configuration file.
 type Config struct {
 	Server    Server     `yaml:"server"`
@@ -147,6 +157,10 @@ type Provider struct {
 	DisableStreamUsage bool `yaml:"disable_stream_usage"`
 	// Mock configures the mock provider.
 	Mock MockOptions `yaml:"mock"`
+	// CircuitBreaker stops sending traffic to a failing model of this provider.
+	CircuitBreaker CircuitBreaker `yaml:"circuit_breaker"`
+	// HealthCheck probes the provider in the background.
+	HealthCheck HealthCheck `yaml:"health_check"`
 
 	// APIKey is resolved from APIKeyEnv at load time.
 	APIKey string `yaml:"-"`
@@ -162,19 +176,65 @@ type MockOptions struct {
 	FailStatus int `yaml:"fail_status"`
 	// FailRate makes a random share of requests (0..1) fail with 503.
 	FailRate float64 `yaml:"fail_rate"`
+	// Outage makes the provider fail everything for Duration out of every Every.
+	Outage Outage `yaml:"outage"`
+}
+
+// Outage is a recurring simulated outage of the mock provider.
+type Outage struct {
+	Every    time.Duration `yaml:"every"`
+	Duration time.Duration `yaml:"duration"`
+}
+
+// CircuitBreaker trips after consecutive failures of one provider model
+// (429, 5xx, transport errors, timeouts) and stops sending it traffic for a
+// while. After the pause one probe request is let through: success closes the
+// breaker, failure opens it again for twice as long, up to MaxOpenTimeout.
+type CircuitBreaker struct {
+	Disabled         bool          `yaml:"disabled"`
+	FailureThreshold int           `yaml:"failure_threshold"` // default 5
+	OpenTimeout      time.Duration `yaml:"open_timeout"`      // default 30s
+	MaxOpenTimeout   time.Duration `yaml:"max_open_timeout"`  // default 5m
+}
+
+// HealthCheck configures background probes (GET /models for HTTP providers).
+// A provider that fails UnhealthyThreshold probes in a row gets no traffic
+// until it passes HealthyThreshold probes in a row.
+type HealthCheck struct {
+	Interval           time.Duration `yaml:"interval"` // 0 disables probing
+	Timeout            time.Duration `yaml:"timeout"`  // default 5s
+	UnhealthyThreshold int           `yaml:"unhealthy_threshold"`
+	HealthyThreshold   int           `yaml:"healthy_threshold"`
 }
 
 // Model is a public model alias that clients use in the "model" field.
 type Model struct {
 	Name string `yaml:"name"`
-	// Targets are tried in order until one succeeds.
-	Targets []Target `yaml:"targets"`
+	// Strategy orders the targets for each request: fallback (default),
+	// weighted or latency. Whatever the order, failed targets fall back to the next.
+	Strategy string   `yaml:"strategy"`
+	Retry    Retry    `yaml:"retry"`
+	Targets  []Target `yaml:"targets"`
+}
+
+// Retry retries a target that failed with a transient error (5xx, transport
+// error, timeout) before moving to the next one. 429 is not retried on the
+// same target: it means "slow down", so the next target is tried instead.
+type Retry struct {
+	MaxAttempts    int           `yaml:"max_attempts"`    // per target, default 1 (no retries)
+	InitialBackoff time.Duration `yaml:"initial_backoff"` // default 100ms
+	MaxBackoff     time.Duration `yaml:"max_backoff"`     // default 2s
 }
 
 // Target points an alias at a concrete model of a provider.
 type Target struct {
 	Provider string `yaml:"provider"`
 	Model    string `yaml:"model"`
+	// Weight is the target's share of traffic with the weighted strategy. Default 1.
+	Weight int `yaml:"weight"`
+	// Timeout bounds one attempt: the whole response, or opening a stream.
+	// 0 leaves only the provider's own timeout.
+	Timeout time.Duration `yaml:"timeout"`
 }
 
 // Load reads, parses and validates the config file at path.
@@ -246,8 +306,48 @@ func (c *Config) applyDefaults() {
 	if c.Cache.Semantic.Threshold == 0 {
 		c.Cache.Semantic.Threshold = 0.95
 	}
+	for i := range c.Models {
+		m := &c.Models[i]
+		if m.Strategy == "" {
+			m.Strategy = StrategyFallback
+		}
+		if m.Retry.MaxAttempts == 0 {
+			m.Retry.MaxAttempts = 1
+		}
+		if m.Retry.InitialBackoff == 0 {
+			m.Retry.InitialBackoff = 100 * time.Millisecond
+		}
+		if m.Retry.MaxBackoff == 0 {
+			m.Retry.MaxBackoff = 2 * time.Second
+		}
+		for j := range m.Targets {
+			if m.Targets[j].Weight == 0 {
+				m.Targets[j].Weight = 1
+			}
+		}
+	}
 	for i := range c.Providers {
 		p := &c.Providers[i]
+		cb := &p.CircuitBreaker
+		if cb.FailureThreshold == 0 {
+			cb.FailureThreshold = 5
+		}
+		if cb.OpenTimeout == 0 {
+			cb.OpenTimeout = 30 * time.Second
+		}
+		if cb.MaxOpenTimeout == 0 {
+			cb.MaxOpenTimeout = 5 * time.Minute
+		}
+		hc := &p.HealthCheck
+		if hc.Timeout == 0 {
+			hc.Timeout = 5 * time.Second
+		}
+		if hc.UnhealthyThreshold == 0 {
+			hc.UnhealthyThreshold = 2
+		}
+		if hc.HealthyThreshold == 0 {
+			hc.HealthyThreshold = 1
+		}
 		if p.Timeout == 0 {
 			p.Timeout = 60 * time.Second
 		}
@@ -292,6 +392,15 @@ func (c *Config) validate() error {
 		if p.Mock.FailRate < 0 || p.Mock.FailRate > 1 {
 			errs = append(errs, fmt.Errorf("providers[%d] %q: mock.fail_rate must be between 0 and 1", i, p.Name))
 		}
+		if o := p.Mock.Outage; o.Every < 0 || o.Duration < 0 || (o.Duration > 0 && o.Every <= o.Duration) {
+			errs = append(errs, fmt.Errorf("providers[%d] %q: mock.outage needs every > duration >= 0", i, p.Name))
+		}
+		if cb := p.CircuitBreaker; cb.FailureThreshold < 0 || cb.OpenTimeout < 0 || cb.MaxOpenTimeout < cb.OpenTimeout {
+			errs = append(errs, fmt.Errorf("providers[%d] %q: circuit_breaker needs failure_threshold >= 1 and max_open_timeout >= open_timeout", i, p.Name))
+		}
+		if hc := p.HealthCheck; hc.Interval < 0 || hc.UnhealthyThreshold < 0 || hc.HealthyThreshold < 0 {
+			errs = append(errs, fmt.Errorf("providers[%d] %q: health_check values must not be negative", i, p.Name))
+		}
 	}
 
 	models := make(map[string]bool, len(c.Models))
@@ -307,12 +416,23 @@ func (c *Config) validate() error {
 		if len(m.Targets) == 0 {
 			errs = append(errs, fmt.Errorf("models[%d] %q: at least one target is required", i, m.Name))
 		}
+		switch m.Strategy {
+		case StrategyFallback, StrategyWeighted, StrategyLatency:
+		default:
+			errs = append(errs, fmt.Errorf("models[%d] %q: unknown strategy %q (want fallback, weighted or latency)", i, m.Name, m.Strategy))
+		}
+		if r := m.Retry; r.MaxAttempts < 1 || r.MaxAttempts > 10 || r.InitialBackoff < 0 || r.MaxBackoff < r.InitialBackoff {
+			errs = append(errs, fmt.Errorf("models[%d] %q: retry needs max_attempts in 1..10 and max_backoff >= initial_backoff", i, m.Name))
+		}
 		for j, t := range m.Targets {
 			if !providers[t.Provider] {
 				errs = append(errs, fmt.Errorf("models[%d] %q targets[%d]: unknown provider %q", i, m.Name, j, t.Provider))
 			}
 			if t.Model == "" {
 				errs = append(errs, fmt.Errorf("models[%d] %q targets[%d]: model is required", i, m.Name, j))
+			}
+			if t.Weight < 0 || t.Timeout < 0 {
+				errs = append(errs, fmt.Errorf("models[%d] %q targets[%d]: weight and timeout must not be negative", i, m.Name, j))
 			}
 		}
 	}

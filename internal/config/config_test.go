@@ -78,6 +78,22 @@ cache: {semantic: {enabled: true, embedding: {provider: a, model: text-embedding
 		{"bad threshold", `
 providers: [{name: a, type: mock}]
 cache: {semantic: {enabled: true, threshold: 1.5, embedding: {provider: a}}}`, "threshold must be in (0, 1]"},
+		{"unknown strategy", `
+providers: [{name: a, type: mock}]
+models: [{name: m, strategy: fastest, targets: [{provider: a, model: x}]}]`, `unknown strategy "fastest"`},
+		{"too many retries", `
+providers: [{name: a, type: mock}]
+models: [{name: m, retry: {max_attempts: 11}, targets: [{provider: a, model: x}]}]`, "retry needs max_attempts in 1..10"},
+		{"backoff cap below start", `
+providers: [{name: a, type: mock}]
+models: [{name: m, retry: {initial_backoff: 1s, max_backoff: 100ms}, targets: [{provider: a, model: x}]}]`, "max_backoff >= initial_backoff"},
+		{"negative weight", `
+providers: [{name: a, type: mock}]
+models: [{name: m, targets: [{provider: a, model: x, weight: -1}]}]`, "weight and timeout must not be negative"},
+		{"breaker cap below start", `
+providers: [{name: a, type: mock, circuit_breaker: {open_timeout: 1m, max_open_timeout: 10s}}]`, "max_open_timeout >= open_timeout"},
+		{"outage longer than period", `
+providers: [{name: a, type: mock, mock: {outage: {every: 10s, duration: 20s}}}]`, "mock.outage needs every > duration"},
 		{"unknown field", `
 providers: [{name: a, type: mock, api_key: oops}]`, "field api_key not found"},
 	}
@@ -105,5 +121,27 @@ cache:
 	if c.Shared || c.Exact.TTL != time.Hour || c.Exact.MaxEntries != 10_000 ||
 		c.Semantic.TTL != 24*time.Hour || c.Semantic.Threshold != 0.95 || c.Semantic.Embedding.Dimensions != 256 {
 		t.Errorf("cache defaults = %+v", c)
+	}
+}
+
+func TestRoutingDefaults(t *testing.T) {
+	cfg, err := Parse([]byte(`
+providers: [{name: a, type: mock}]
+models: [{name: m, targets: [{provider: a, model: x}]}]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, p := cfg.Models[0], cfg.Providers[0]
+	if m.Strategy != StrategyFallback || m.Retry.MaxAttempts != 1 || m.Retry.InitialBackoff != 100*time.Millisecond ||
+		m.Retry.MaxBackoff != 2*time.Second || m.Targets[0].Weight != 1 || m.Targets[0].Timeout != 0 {
+		t.Errorf("model defaults = %+v", m)
+	}
+	cb, hc := p.CircuitBreaker, p.HealthCheck
+	if cb.Disabled || cb.FailureThreshold != 5 || cb.OpenTimeout != 30*time.Second || cb.MaxOpenTimeout != 5*time.Minute {
+		t.Errorf("breaker defaults = %+v", cb)
+	}
+	if hc.Interval != 0 || hc.Timeout != 5*time.Second || hc.UnhealthyThreshold != 2 || hc.HealthyThreshold != 1 {
+		t.Errorf("health check defaults = %+v", hc)
 	}
 }
