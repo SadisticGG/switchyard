@@ -1,6 +1,7 @@
-# Local stack: gateway + PostgreSQL + Redis + Prometheus + Grafana + Jaeger.
+# Local stack: gateway + admin console + PostgreSQL + Redis + Prometheus + Grafana + Jaeger.
 #   docker compose up --build
 #   Gateway    http://localhost:8080
+#   Console    http://localhost:3100   (sign in with the admin token below)
 #   Grafana    http://localhost:3000   (dashboard "Switchyard — LLM gateway")
 #   Jaeger     http://localhost:16686  (traces)
 #   Prometheus http://localhost:9090
@@ -24,6 +25,17 @@ services:
         condition: service_healthy
       jaeger:
         condition: service_started
+
+  console:
+    build: ./web
+    ports:
+      - "3100:3000"
+    environment:
+      GATEWAY_URL: http://switchyard:8080
+      SESSION_SECRET: dev-session-secret-change-me-0123456789abcdef
+      INSECURE_COOKIES: "1" # the local stack is plain http
+    depends_on:
+      - switchyard
 
   postgres:
     image: pgvector/pgvector:pg17   # PostgreSQL 17 + pgvector, for the semantic cache
