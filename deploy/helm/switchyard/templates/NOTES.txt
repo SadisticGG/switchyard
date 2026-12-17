@@ -3,6 +3,9 @@ Switchyard {{ .Chart.AppVersion }} is installed as "{{ .Release.Name }}".
 Gateway (OpenAI-compatible API):
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "switchyard.fullname" . }} 8080:{{ .Values.service.port }}
   curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+{{- if and .Values.config.auth .Values.config.auth.enabled }}
+    -H "Authorization: Bearer $API_KEY" \
+{{- end }}
     -d '{"model":"{{ (index .Values.config.models 0).name }}","messages":[{"role":"user","content":"hi"}]}'
 {{- if .Values.console.enabled }}
 
