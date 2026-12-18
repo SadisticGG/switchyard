@@ -64,7 +64,8 @@ type Options struct {
 	// CacheShared lets keys share cached answers instead of one cache per key.
 	CacheShared bool
 
-	// Metrics is optional; when set it is served at MetricsPath (default /metrics).
+	// Metrics is optional. It is served here only if MetricsPath is set: the
+	// numbers are not for clients, so they normally get their own listener.
 	Metrics     *telemetry.Metrics
 	MetricsPath string
 	// ReadyChecks back GET /readyz, e.g. {"postgres": db.Ping}.
@@ -83,9 +84,6 @@ func New(o Options) http.Handler {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	if o.MetricsPath == "" {
-		o.MetricsPath = "/metrics"
-	}
 	s := &Server{Options: o}
 
 	mux := http.NewServeMux()
@@ -96,7 +94,7 @@ func New(o Options) http.Handler {
 		_, _ = io.WriteString(w, "ok")
 	})
 	mux.HandleFunc("GET /readyz", s.handleReady)
-	if o.Metrics != nil {
+	if o.Metrics != nil && o.MetricsPath != "" {
 		mux.Handle("GET "+o.MetricsPath, o.Metrics.Handler())
 	}
 	if o.KeyStore != nil && o.AdminToken != "" {
@@ -124,7 +122,9 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	status, checks := http.StatusOK, map[string]string{}
 	for name, check := range s.ReadyChecks {
 		if err := check(ctx); err != nil {
-			status, checks[name] = http.StatusServiceUnavailable, err.Error()
+			// The endpoint is public: addresses and driver errors go to the log.
+			s.Logger.WarnContext(r.Context(), "readiness check failed", "check", name, "error", err)
+			status, checks[name] = http.StatusServiceUnavailable, "unavailable"
 			continue
 		}
 		checks[name] = "ok"
@@ -193,14 +193,31 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	resp, target, err := s.Router.Complete(r.Context(), req)
 	if err != nil {
-		s.record(r.Context(), rec, target, s.writeRouteError(w, r, err), nil)
+		status := s.writeRouteError(w, r, err)
+		s.record(r.Context(), rec, target, status, abandonedUsage(req, status))
 		return
+	}
+	used := resp.Usage
+	if used == nil {
+		var out api.OutputEstimator
+		out.Add(resp.Body)
+		used = api.FillUsage(nil, req.EstimatePromptTokens(), out.Tokens())
 	}
 	setTargetHeaders(w, target)
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(resp.Body)
-	s.Cache.Store(r.Context(), lookup, s.cacheEntry(resp.Body, target, resp.Usage))
-	s.record(r.Context(), rec, target, http.StatusOK, resp.Usage)
+	s.Cache.Store(r.Context(), lookup, s.cacheEntry(resp.Body, target, used))
+	s.record(r.Context(), rec, target, http.StatusOK, used)
+}
+
+// abandonedUsage is what a request costs when the client hung up before the
+// answer: the provider was sent the prompt and may well bill for it.
+// Requests that failed for any other reason cost nothing.
+func abandonedUsage(req *api.ChatRequest, status int) *api.Usage {
+	if status != StatusClientClosed {
+		return nil
+	}
+	return api.FillUsage(nil, req.EstimatePromptTokens(), 0)
 }
 
 // cacheScope keeps each key's answers to itself unless sharing is enabled.
@@ -305,7 +322,8 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 	ctx := r.Context()
 	stream, target, err := s.Router.Stream(ctx, req)
 	if err != nil {
-		s.record(ctx, rec, target, s.writeRouteError(w, r, err), nil)
+		status := s.writeRouteError(w, r, err)
+		s.record(ctx, rec, target, status, abandonedUsage(req, status))
 		return
 	}
 	defer func() { _ = stream.Close() }()
@@ -320,9 +338,18 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 		asm = cache.NewAssembler()
 	}
 
-	// Whatever happens, bill what the upstream reported.
-	status := http.StatusOK
-	defer func() { s.record(ctx, rec, target, status, stream.Usage()) }()
+	// Whatever happens, bill what the upstream reported. Usage arrives in the
+	// last chunk, so a stream that was cut short is billed by estimate:
+	// otherwise hanging up just before the end would make answers free.
+	status, complete := http.StatusOK, false
+	var out api.OutputEstimator
+	defer func() {
+		used := stream.Usage()
+		if used == nil || !complete {
+			used = api.FillUsage(used, req.EstimatePromptTokens(), out.Tokens())
+		}
+		s.record(ctx, rec, target, status, used)
+	}()
 
 	first := true
 	for {
@@ -332,6 +359,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 			s.Metrics.ObserveTimeToFirstToken(target.Provider.Name(), s.Now().Sub(rec.start))
 		}
 		if errors.Is(err, io.EOF) {
+			complete = true
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 			_ = rc.Flush()
 			if asm != nil {
@@ -350,12 +378,13 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 			status = http.StatusBadGateway
 			s.Logger.ErrorContext(ctx, "stream interrupted", "provider", target.Provider.Name(), "error", err)
 			payload, _ := json.Marshal(api.ErrorResponse{Error: api.ErrorBody{
-				Message: err.Error(), Type: "upstream_error",
+				Message: clientMessage(err), Type: "upstream_error",
 			}})
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
 			_ = rc.Flush()
 			return
 		}
+		out.Add(chunk)
 		if asm != nil {
 			asm.Add(chunk)
 		}
@@ -437,13 +466,33 @@ func (s *Server) writeRouteError(w http.ResponseWriter, r *http.Request, err err
 			status = http.StatusBadGateway
 		}
 		s.Logger.WarnContext(r.Context(), "request failed", "error", err)
-		writeError(w, status, "upstream_error", "", err.Error())
+		writeError(w, status, "upstream_error", "", clientMessage(err))
 		return status
 	}
 
 	s.Logger.ErrorContext(r.Context(), "unexpected error", "error", err)
 	writeError(w, http.StatusInternalServerError, "server_error", "", "internal error")
 	return http.StatusInternalServerError
+}
+
+// clientMessage says what a client may know about an upstream failure. Its own
+// mistakes (4xx) are passed on; network errors, rejected credentials and 5xx
+// bodies can name internal hosts or parts of a key and stay in the log.
+func clientMessage(err error) string {
+	var pe *provider.Error
+	if !errors.As(err, &pe) {
+		return "upstream error"
+	}
+	switch code := pe.StatusCode; {
+	case code == http.StatusUnauthorized, code == http.StatusForbidden:
+		return pe.Provider + ": the provider rejected the gateway's credentials"
+	case code >= 400 && code < 500:
+		return pe.Error()
+	case code != 0:
+		return fmt.Sprintf("%s: status %d", pe.Provider, code)
+	default:
+		return pe.Provider + ": provider unavailable"
+	}
 }
 
 // recordHit queues the usage event of a request served from the cache.

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // ChatRequest is the part of an OpenAI Chat Completions request the gateway
@@ -47,8 +49,41 @@ func ParseChatRequest(body []byte) (*ChatRequest, error) {
 	if len(r.Messages) == 0 {
 		return nil, errors.New(`field "messages" must not be empty`)
 	}
+	if len(r.Model) > maxModelLen || strings.ContainsFunc(r.Model, unicode.IsControl) {
+		return nil, fmt.Errorf(`field "model" must be at most %d bytes without control characters`, maxModelLen)
+	}
+	if err := rejectAmbiguousFields(body); err != nil {
+		return nil, err
+	}
 	r.Raw = body
 	return &r, nil
+}
+
+const maxModelLen = 256
+
+// The fields the gateway acts on, in their exact spelling.
+var knownFields = []string{
+	"model", "messages", "stream", "temperature", "top_p",
+	"max_tokens", "max_completion_tokens", "stop", "stream_options",
+}
+
+// rejectAmbiguousFields refuses other spellings of the fields above.
+// encoding/json matches names case-insensitively, most upstreams don't: with
+// {"stream":true,"Stream":false} the gateway would see a plain request and the
+// provider a streamed one, whose usage would then go unnoticed and unbilled.
+func rejectAmbiguousFields(body []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return fmt.Errorf("invalid JSON body: %w", err)
+	}
+	for name := range fields {
+		for _, known := range knownFields {
+			if name != known && strings.EqualFold(name, known) {
+				return fmt.Errorf("unknown field %q: did you mean %q?", name, known)
+			}
+		}
+	}
+	return nil
 }
 
 // UpstreamBody returns the original request body with "model" replaced.
@@ -64,6 +99,10 @@ func (r *ChatRequest) UpstreamBody(model string, includeUsage bool) ([]byte, err
 		return nil, err
 	}
 	fields["model"] = m
+	// Send the value the gateway acted on, whatever the raw body repeats.
+	if _, ok := fields["stream"]; ok || r.Stream {
+		fields["stream"] = json.RawMessage(strconv.FormatBool(r.Stream))
+	}
 
 	if r.Stream && includeUsage {
 		opts := map[string]json.RawMessage{}

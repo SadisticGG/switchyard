@@ -53,3 +53,8 @@ capabilities:
 seccompProfile:
   type: RuntimeDefault
 {{- end -}}
+
+{{/* The port of config.telemetry.metrics_addr, e.g. 9464 for ":9464". */}}
+{{- define "switchyard.metricsPort" -}}
+{{- (.Values.config.telemetry | default dict).metrics_addr | default ":9464" | splitList ":" | last -}}
+{{- end }}

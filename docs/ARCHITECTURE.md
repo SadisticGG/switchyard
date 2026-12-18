@@ -119,6 +119,19 @@ unidentified caller is not acceptable.
 **Migrations are embedded** in the binary and applied at startup inside one transaction, guarded
 by a PostgreSQL advisory lock so several instances can start at once.
 
+**Every answer has a cost, even a cut-off one.** Providers report usage in the last chunk of a
+stream, so a client that hangs up just before it would pay nothing. When the final usage is
+missing, the gateway estimates it from the prompt and the chunks it relayed: about four bytes per
+token, at least one token per chunk. Reported usage always wins over the estimate.
+
+**One reading of a request.** `encoding/json` matches field names case-insensitively and most
+providers don't, so `{"stream":true,"Stream":false}` could mean two things. Requests that spell a
+field the gateway acts on differently are refused instead of guessed at.
+
+**Budgets are checked before a request and charged after it**, because the cost is unknown until the
+answer is complete. Requests already in flight when a budget runs out are still served, so a key
+can overshoot by what it has running at once; `rpm_limit` bounds that.
+
 ## Observability (M3)
 
 **Metrics on a private registry.** `telemetry.Metrics` owns its Prometheus registry instead of the
@@ -147,7 +160,7 @@ recorded, so a caller's trace is never cut in half; for new traces `sample_ratio
 With tracing disabled the global no-op provider makes spans essentially free.
 
 **Liveness vs readiness.** `/healthz` answers while the process runs; `/readyz` pings PostgreSQL
-and Redis and returns 503 with the failing check, so an orchestrator stops sending traffic
+and Redis and returns 503 naming the failing check (the error itself goes to the log: the endpoint is public), so an orchestrator stops sending traffic
 without restarting a gateway that is only waiting for a dependency.
 
 ## Resilience and routing (M5)

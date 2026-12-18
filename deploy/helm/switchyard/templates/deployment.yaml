@@ -45,6 +45,10 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            {{- if ne (include "switchyard.metricsPort" .) "8080" }}
+            - name: metrics
+              containerPort: {{ include "switchyard.metricsPort" . }}
+            {{- end }}
           {{- if or .Values.secrets.existingSecret .Values.secrets.values }}
           envFrom:
             - secretRef:

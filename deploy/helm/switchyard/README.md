@@ -32,7 +32,7 @@ or, for a quick test, let the chart create the Secret:
 ```yaml
 secrets:
   values:
-    SWITCHYARD_ADMIN_TOKEN: change-me
+    SWITCHYARD_ADMIN_TOKEN: ...     # 16+ characters: openssl rand -hex 32
     OPENAI_API_KEY: sk-...
 ```
 
@@ -66,6 +66,7 @@ render that combination.
   Redis is unreachable, so traffic moves to healthy pods.
 - **Restricted security**: non-root, read-only root filesystem, no capabilities, seccomp
   `RuntimeDefault`, no service account token.
+- **Private metrics**: served on their own port (9464), which the Ingress never routes to.
 - **Config and secret checksums** in pod annotations, so `helm upgrade` rolls pods on change.
 
 ## Tested

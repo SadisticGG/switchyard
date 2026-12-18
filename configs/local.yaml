@@ -14,6 +14,7 @@ storage:
   redis_addr: redis:6379
 
 telemetry:
+  metrics_addr: ":9464"    # its own listener, not for clients
   metrics_path: /metrics
   tracing:
     enabled: true

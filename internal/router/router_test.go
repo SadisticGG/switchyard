@@ -135,11 +135,12 @@ func TestNoFallbackAfterCancel(t *testing.T) {
 func TestResolve(t *testing.T) {
 	r := newRouter(t, &fakeProvider{name: "a"})
 
-	targets, err := r.Resolve("a/some-model")
-	if err != nil || len(targets) != 1 || targets[0].Model != "some-model" {
+	targets, err := r.Resolve("a/a-model")
+	if err != nil || len(targets) != 1 || targets[0].Model != "a-model" {
 		t.Errorf("direct addressing: %v %v", targets, err)
 	}
-	for _, m := range []string{"nope", "zzz/model", "a/"} {
+	// Only configured models: any other name would escape pricing and pile up breakers.
+	for _, m := range []string{"nope", "zzz/model", "a/", "a/made-up"} {
 		if _, err := r.Resolve(m); !errors.Is(err, ErrUnknownModel) {
 			t.Errorf("Resolve(%q) err = %v, want ErrUnknownModel", m, err)
 		}

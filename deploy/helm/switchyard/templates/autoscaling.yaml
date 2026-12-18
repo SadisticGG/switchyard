@@ -50,7 +50,7 @@ spec:
     matchLabels:
       {{- include "switchyard.selectorLabels" . | nindent 6 }}
   endpoints:
-    - port: http
+    - port: {{ ternary "http" "metrics" (eq (include "switchyard.metricsPort" .) "8080") }}
       path: {{ .Values.config.telemetry.metrics_path | default "/metrics" }}
       interval: {{ .Values.serviceMonitor.interval }}
 {{- end }}

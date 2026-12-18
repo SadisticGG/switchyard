@@ -98,11 +98,11 @@ docker compose up --build
 ```
 
 Create a key with a $5 monthly budget and a 60 requests/minute limit
-(`dev-admin-token` is set in `docker-compose.yml` for local use only):
+(`dev-admin-token-local` is set in `docker-compose.yml` for local use only):
 
 ```bash
 curl -s localhost:8080/admin/keys \
-  -H 'Authorization: Bearer dev-admin-token' \
+  -H 'Authorization: Bearer dev-admin-token-local' \
   -d '{"name":"my-app","monthly_budget_usd":5,"rpm_limit":60,"allowed_models":["demo","fast"]}'
 ```
 
@@ -117,7 +117,7 @@ curl -s localhost:8080/v1/chat/completions \
   -H "Authorization: Bearer sy-Qm3x7a..." \
   -d '{"model":"demo","messages":[{"role":"user","content":"Hello!"}]}'
 
-curl -s localhost:8080/admin/keys/key_9f2c.../usage -H 'Authorization: Bearer dev-admin-token'
+curl -s localhost:8080/admin/keys/key_9f2c.../usage -H 'Authorization: Bearer dev-admin-token-local'
 # {"requests":1,"prompt_tokens":1,"completion_tokens":4,"cost_usd":0.009,"monthly_budget_usd":5, ...}
 ```
 
@@ -140,7 +140,7 @@ Report endpoints take `since` and `until` (RFC 3339, default the last 24 hours) 
 ### Admin console
 
 The stack includes a web console at <http://localhost:3100>; sign in with the admin token
-(`dev-admin-token` locally).
+(`dev-admin-token-local` locally).
 
 - **Overview**: requests, spend, cache savings, error rate and upstream latency for 1 hour to
   30 days, with breakdowns by model, provider and key
@@ -170,13 +170,14 @@ have random latency and failures, so the graphs show something real. Generate tr
 go run ./cmd/loadgen -key sy-Qm3x7a... -duration 5m -concurrency 8
 ```
 
-- **Grafana**, http://localhost:3000: the "Switchyard — LLM gateway" dashboard shows request rate, error rate,
+- **Grafana**, http://localhost:3001: the "Switchyard — LLM gateway" dashboard shows request rate, error rate,
   p50/p95/p99 latency, time to first token per provider, provider calls by outcome, fallbacks,
   rejections by reason, tokens/s and spend per model.
 - **Jaeger**, http://localhost:16686: one trace per request. Each provider attempt is a span
   (`chat mock-large`) with `gen_ai.*` attributes and token counts; a failed attempt followed by
   a fallback is easy to spot. Access logs carry the same `trace_id`.
-- **Prometheus**, http://localhost:9090; raw metrics are at http://localhost:8080/metrics.
+- **Prometheus**, http://localhost:9090; raw metrics are at http://localhost:9464/metrics,
+  a listener of their own, so the public port does not show traffic and spend.
 
 | Metric | Labels | |
 |---|---|---|
@@ -196,6 +197,7 @@ go run ./cmd/loadgen -key sy-Qm3x7a... -duration 5m -concurrency 8
 
 ```yaml
 telemetry:
+  metrics_addr: ":9464"          # default; same as server.addr to share the public port
   metrics_path: /metrics
   tracing:
     enabled: true
@@ -298,6 +300,13 @@ storage:                         # omit both for in-memory (dev only)
 pricing:                         # USD per 1M tokens
   - { provider: anthropic, model: claude-sonnet-5-5, input: 3, output: 15 }
 ```
+
+Clients can also address a model as `provider/model`, if an alias targets it or it has a price.
+Any other name is a 404: budgets only work for models the gateway can price. A model without a
+price costs $0 in reports, and the gateway warns about it at startup when auth is on.
+
+The admin token must be at least 16 characters (`openssl rand -hex 32`). See
+[SECURITY.md](SECURITY.md) for the threat model and what to check before exposing a gateway.
 
 Full examples: [configs/demo.yaml](configs/demo.yaml), [configs/example.yaml](configs/example.yaml),
 [configs/local.yaml](configs/local.yaml).

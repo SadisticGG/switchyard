@@ -94,3 +94,55 @@ func TestMessageText(t *testing.T) {
 		}
 	}
 }
+
+// Names that differ only in case would be read one way here and another way
+// upstream; control characters in a model name cannot be stored.
+func TestParseRejectsAmbiguousRequests(t *testing.T) {
+	const rest = `"messages":[{"role":"user","content":"hi"}]`
+	for _, body := range []string{
+		`{"model":"m","stream":true,"Stream":false,` + rest + `}`,
+		`{"model":"m","\u017ftream":false,` + rest + `}`, // "ſ" folds to "s"
+		`{"model":"m","MAX_TOKENS":1,` + rest + `}`,
+		`{"model":"a\u0000b",` + rest + `}`,
+		`{"model":"` + strings.Repeat("m", 257) + `",` + rest + `}`,
+	} {
+		if _, err := ParseChatRequest([]byte(body)); err == nil {
+			t.Errorf("accepted %.80s", body)
+		}
+	}
+}
+
+func TestUpstreamBodySendsParsedStream(t *testing.T) {
+	req, err := ParseChatRequest([]byte(`{"model":"m","stream":true,"stream":null,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := req.UpstreamBody("m", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"stream":true`) {
+		t.Errorf("gateway streams, upstream gets %s", raw)
+	}
+}
+
+func TestEstimates(t *testing.T) {
+	req, err := ParseChatRequest([]byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"12345678"},{"type":"image_url","image_url":{"url":"data:AAAA"}}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := req.EstimatePromptTokens(); got != 1002 {
+		t.Errorf("prompt = %d, want 2 for the text and 1000 for the image", got)
+	}
+	var out OutputEstimator
+	out.Add([]byte(`{"choices":[{"delta":{"role":"assistant","content":""}}]}`))
+	out.Add([]byte(`{"choices":[{"delta":{"content":"12345678"}}]}`))
+	out.Add([]byte(`{"choices":[{"delta":{"content":null,"reasoning":"1234"}}]}`))
+	if got := out.Tokens(); got != 3 {
+		t.Errorf("completion = %d, want 3", got)
+	}
+	// Anthropic reports the prompt at the start and the output at the end.
+	if u := FillUsage(&Usage{PromptTokens: 7}, 100, 3); u.PromptTokens != 7 || u.CompletionTokens != 3 || u.TotalTokens != 10 {
+		t.Errorf("FillUsage = %+v", u)
+	}
+}

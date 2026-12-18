@@ -145,3 +145,15 @@ models: [{name: m, targets: [{provider: a, model: x}]}]
 		t.Errorf("health check defaults = %+v", hc)
 	}
 }
+
+func TestShortAdminToken(t *testing.T) {
+	const cfg = `
+providers: [{name: a, type: mock}]
+auth: {enabled: true, admin_token_env: TEST_ADMIN_TOKEN}`
+	for token, ok := range map[string]bool{"": true, "short": false, "0123456789abcdef": true} {
+		t.Setenv("TEST_ADMIN_TOKEN", token)
+		if _, err := Parse([]byte(cfg)); (err == nil) != ok {
+			t.Errorf("token %q: err = %v", token, err)
+		}
+	}
+}

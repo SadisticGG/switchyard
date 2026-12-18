@@ -19,6 +19,7 @@ config:
     log_level: info
     shutdown_timeout: 15s
   telemetry:
+    metrics_addr: ":9464"    # own port, never on the Ingress
     metrics_path: /metrics
   providers:
     - name: primary
@@ -40,7 +41,7 @@ config:
 secrets:
   existingSecret: ""
   values: {}
-  #  SWITCHYARD_ADMIN_TOKEN: change-me
+  #  SWITCHYARD_ADMIN_TOKEN: ...   # 16+ characters
   #  DATABASE_URL: postgres://user:pass@host:5432/switchyard
   #  OPENAI_API_KEY: sk-...
 
