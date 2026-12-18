@@ -188,6 +188,12 @@ func (db *DB) RevokeKey(ctx context.Context, id string, at time.Time) error {
 	return nil
 }
 
+// text makes s storable. PostgreSQL refuses NUL and invalid UTF-8, and COPY is
+// all or nothing: one bad string would lose every event in the batch.
+func text(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "\uFFFD")
+}
+
 // WriteEvents implements usage.Store using COPY, the fastest bulk insert path.
 func (db *DB) WriteEvents(ctx context.Context, events []usage.Event) error {
 	if len(events) == 0 {
@@ -204,7 +210,7 @@ func (db *DB) WriteEvents(ctx context.Context, events []usage.Event) error {
 			if e.KeyID != "" {
 				keyID = &e.KeyID
 			}
-			return []any{keyID, e.RequestID, e.Model, e.Provider, e.UpstreamModel, int32(e.Status),
+			return []any{keyID, text(e.RequestID), text(e.Model), text(e.Provider), text(e.UpstreamModel), int32(e.Status),
 				int32(e.PromptTokens), int32(e.CompletionTokens), e.CostMicros, int32(e.Latency.Milliseconds()),
 				e.Streamed, e.CreatedAt, e.Cache, e.SavedMicros}, nil
 		}),

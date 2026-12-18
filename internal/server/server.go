@@ -193,14 +193,31 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	resp, target, err := s.Router.Complete(r.Context(), req)
 	if err != nil {
-		s.record(r.Context(), rec, target, s.writeRouteError(w, r, err), nil)
+		status := s.writeRouteError(w, r, err)
+		s.record(r.Context(), rec, target, status, abandonedUsage(req, status))
 		return
+	}
+	used := resp.Usage
+	if used == nil {
+		var out api.OutputEstimator
+		out.Add(resp.Body)
+		used = api.FillUsage(nil, req.EstimatePromptTokens(), out.Tokens())
 	}
 	setTargetHeaders(w, target)
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(resp.Body)
-	s.Cache.Store(r.Context(), lookup, s.cacheEntry(resp.Body, target, resp.Usage))
-	s.record(r.Context(), rec, target, http.StatusOK, resp.Usage)
+	s.Cache.Store(r.Context(), lookup, s.cacheEntry(resp.Body, target, used))
+	s.record(r.Context(), rec, target, http.StatusOK, used)
+}
+
+// abandonedUsage is what a request costs when the client hung up before the
+// answer: the provider was sent the prompt and may well bill for it.
+// Requests that failed for any other reason cost nothing.
+func abandonedUsage(req *api.ChatRequest, status int) *api.Usage {
+	if status != StatusClientClosed {
+		return nil
+	}
+	return api.FillUsage(nil, req.EstimatePromptTokens(), 0)
 }
 
 // cacheScope keeps each key's answers to itself unless sharing is enabled.
@@ -305,7 +322,8 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 	ctx := r.Context()
 	stream, target, err := s.Router.Stream(ctx, req)
 	if err != nil {
-		s.record(ctx, rec, target, s.writeRouteError(w, r, err), nil)
+		status := s.writeRouteError(w, r, err)
+		s.record(ctx, rec, target, status, abandonedUsage(req, status))
 		return
 	}
 	defer func() { _ = stream.Close() }()
@@ -320,9 +338,18 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 		asm = cache.NewAssembler()
 	}
 
-	// Whatever happens, bill what the upstream reported.
-	status := http.StatusOK
-	defer func() { s.record(ctx, rec, target, status, stream.Usage()) }()
+	// Whatever happens, bill what the upstream reported. Usage arrives in the
+	// last chunk, so a stream that was cut short is billed by estimate:
+	// otherwise hanging up just before the end would make answers free.
+	status, complete := http.StatusOK, false
+	var out api.OutputEstimator
+	defer func() {
+		used := stream.Usage()
+		if used == nil || !complete {
+			used = api.FillUsage(used, req.EstimatePromptTokens(), out.Tokens())
+		}
+		s.record(ctx, rec, target, status, used)
+	}()
 
 	first := true
 	for {
@@ -332,6 +359,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 			s.Metrics.ObserveTimeToFirstToken(target.Provider.Name(), s.Now().Sub(rec.start))
 		}
 		if errors.Is(err, io.EOF) {
+			complete = true
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 			_ = rc.Flush()
 			if asm != nil {
@@ -356,6 +384,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 			_ = rc.Flush()
 			return
 		}
+		out.Add(chunk)
 		if asm != nil {
 			asm.Add(chunk)
 		}

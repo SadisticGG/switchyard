@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/SadisticGG/switchyard/internal/keys"
 	"github.com/SadisticGG/switchyard/internal/usage"
@@ -70,6 +71,8 @@ func (req *createKeyRequest) validate() error {
 	switch {
 	case req.Name == "":
 		return errors.New(`"name" is required`)
+	case strings.ContainsFunc(req.Name, unicode.IsControl):
+		return errors.New(`"name" must not contain control characters`)
 	case len(req.Name) > 100:
 		return errors.New(`"name" must be at most 100 characters`)
 	case req.MonthlyBudgetUSD != nil && *req.MonthlyBudgetUSD < 0:
@@ -80,6 +83,9 @@ func (req *createKeyRequest) validate() error {
 	for _, m := range req.AllowedModels {
 		if strings.TrimSpace(m) == "" {
 			return errors.New(`"allowed_models" must not contain empty names`)
+		}
+		if strings.ContainsFunc(m, unicode.IsControl) {
+			return errors.New(`"allowed_models" must not contain control characters`)
 		}
 	}
 	return nil

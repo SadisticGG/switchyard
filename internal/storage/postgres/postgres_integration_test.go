@@ -128,3 +128,17 @@ func TestUsageStore(t *testing.T) {
 		t.Errorf("empty summary = %+v", empty)
 	}
 }
+
+// One unstorable string must not lose the rest of the batch.
+func TestWriteEventsWithInvalidText(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	events := []usage.Event{
+		{RequestID: "ok", Model: "m", Status: 200, CostMicros: 5, CreatedAt: now},
+		{RequestID: "\xff", Model: "a\x00b", Status: 404, CreatedAt: now},
+	}
+	if err := db.WriteEvents(ctx, events); err != nil {
+		t.Fatal(err)
+	}
+}
