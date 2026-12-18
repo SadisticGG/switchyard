@@ -136,6 +136,9 @@ type Server struct {
 	Addr            string        `yaml:"addr"`
 	LogLevel        string        `yaml:"log_level"`
 	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
+	// DebugAddr serves net/http/pprof on a separate listener, e.g.
+	// "localhost:6060". Off when empty; never expose it publicly.
+	DebugAddr string `yaml:"debug_addr"`
 }
 
 // Provider describes one upstream LLM provider.

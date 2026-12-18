@@ -1,0 +1,30 @@
+# Benchmark: the gateway with everything a request touches in production:
+# key lookup (PostgreSQL, cached), rate limit and budget checks (Redis),
+# exact-cache lookup and store (Redis), usage recording (PostgreSQL COPY),
+# cost accounting and metrics. Prompts are unique, so every request misses
+# the cache and goes upstream: the worst case for overhead.
+server:
+  addr: ":8080"
+  log_level: warn
+  debug_addr: ":6060"         # pprof, reachable only inside the bench network
+auth:
+  enabled: true
+  admin_token_env: SWITCHYARD_ADMIN_TOKEN
+storage:
+  postgres_dsn_env: DATABASE_URL
+  redis_addr: redis:6379
+telemetry:
+  metrics_path: /metrics
+cache:
+  exact: { enabled: true, ttl: 10m }
+providers:
+  - name: upstream
+    type: openai
+    base_url: http://upstream:9000/v1
+    timeout: 30s
+models:
+  - name: bench
+    targets:
+      - { provider: upstream, model: bench-model }
+pricing:
+  - { provider: upstream, model: bench-model, input: 1, output: 2 }

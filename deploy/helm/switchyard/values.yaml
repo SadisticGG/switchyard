@@ -1,0 +1,110 @@
+# Default values run the gateway with mock providers and no storage, so the
+# chart installs on any cluster without API keys. For production, set
+# config (providers, auth, storage) and secrets; see values-production.yaml.
+
+image:
+  repository: ghcr.io/sadisticgg/switchyard
+  tag: ""                      # defaults to the chart's appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+replicaCount: 2
+
+# The gateway's YAML config, rendered into a ConfigMap. Secrets never go here:
+# the config names environment variables (api_key_env, postgres_dsn_env,
+# admin_token_env) and their values come from the Secret below.
+config:
+  server:
+    addr: ":8080"
+    log_level: info
+    shutdown_timeout: 15s
+  telemetry:
+    metrics_path: /metrics
+  providers:
+    - name: primary
+      type: mock
+      mock: { latency: 40ms, jitter: 80ms, fail_rate: 0.05 }
+      health_check: { interval: 10s }
+    - name: backup
+      type: mock
+      mock: { latency: 80ms, jitter: 120ms }
+  models:
+    - name: demo
+      retry: { max_attempts: 2 }
+      targets:
+        - { provider: primary, model: mock-large, timeout: 5s }
+        - { provider: backup, model: mock-large }
+
+# Environment variables from a Secret. Either list values here (the chart
+# creates the Secret) or name a Secret you manage, e.g. with External Secrets.
+secrets:
+  existingSecret: ""
+  values: {}
+  #  SWITCHYARD_ADMIN_TOKEN: change-me
+  #  DATABASE_URL: postgres://user:pass@host:5432/switchyard
+  #  OPENAI_API_KEY: sk-...
+
+extraEnv: []
+
+service:
+  type: ClusterIP
+  port: 8080
+
+resources:
+  requests: { cpu: 100m, memory: 64Mi }
+  limits: { memory: 256Mi }
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# Requires the Prometheus Operator CRDs.
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  labels: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: llm.example.com
+  tls: []
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+console:
+  enabled: true
+  image:
+    repository: ghcr.io/sadisticgg/switchyard-console
+    tag: ""
+    pullPolicy: IfNotPresent
+  replicaCount: 1
+  # 32+ characters that seal session cookies. Leave empty to generate one at
+  # install (kept across upgrades), or name a Secret with key SESSION_SECRET.
+  sessionSecret: ""
+  existingSecret: ""
+  # Set when the console is served over plain http (local clusters only).
+  insecureCookies: false
+  service:
+    type: ClusterIP
+    port: 3000
+  resources:
+    requests: { cpu: 50m, memory: 96Mi }
+    limits: { memory: 256Mi }
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    host: console.example.com
+    tls: []

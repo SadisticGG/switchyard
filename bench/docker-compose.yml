@@ -1,0 +1,61 @@
+# Benchmark stand: a fake upstream with a fixed delay, the gateway in two
+# configurations in front of it, and k6. Each service gets fixed CPUs so
+# runs are comparable. See bench/README.md.
+#   docker compose -f bench/docker-compose.yml up -d --build --wait
+#   docker compose -f bench/docker-compose.yml run --rm k6 run /k6/overhead.js
+name: switchyard-bench
+
+x-cpus: &gateway-cpus
+  cpus: "2"
+
+services:
+  upstream:
+    build: { context: .., dockerfile: bench/upstream/Dockerfile }
+    command: ["-delay", "${UPSTREAM_DELAY:-50ms}"]
+    cpus: "2"
+
+  gw-proxy:
+    build: { context: .., args: { VERSION: bench } }
+    command: ["-config", "/bench/proxy.yaml"]
+    volumes: ["./proxy.yaml:/bench/proxy.yaml:ro"]
+    <<: *gateway-cpus
+    depends_on: [upstream]
+
+  gw-full:
+    build: { context: .., args: { VERSION: bench } }
+    command: ["-config", "/bench/full.yaml"]
+    volumes: ["./full.yaml:/bench/full.yaml:ro"]
+    environment:
+      DATABASE_URL: postgres://bench:bench@postgres:5432/bench?sslmode=disable
+      SWITCHYARD_ADMIN_TOKEN: bench-admin-token
+    <<: *gateway-cpus
+    depends_on:
+      upstream: { condition: service_started }
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment: { POSTGRES_USER: bench, POSTGRES_PASSWORD: bench, POSTGRES_DB: bench }
+    cpus: "2"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bench"]
+      interval: 2s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    cpus: "1"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 20
+
+  k6:
+    image: grafana/k6:2.4.0
+    profiles: [tools]
+    volumes:
+      - ./k6:/k6:ro
+      - ./results:/results
+    environment:
+      ADMIN_TOKEN: bench-admin-token

@@ -1,0 +1,15 @@
+{{- $auth := and .Values.config.auth .Values.config.auth.enabled }}
+{{- $postgres := and .Values.config.storage .Values.config.storage.postgres_dsn_env }}
+{{- $replicas := ternary .Values.autoscaling.maxReplicas .Values.replicaCount .Values.autoscaling.enabled }}
+{{- if and $auth (not $postgres) (gt (int $replicas) 1) }}
+{{- fail "config.auth.enabled needs config.storage.postgres_dsn_env when running more than one replica: without PostgreSQL each pod keeps its own API keys in memory" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "switchyard.fullname" . }}
+  labels:
+    {{- include "switchyard.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    {{- toYaml .Values.config | nindent 4 }}

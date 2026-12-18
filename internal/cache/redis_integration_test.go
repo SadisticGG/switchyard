@@ -9,10 +9,12 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
 	"github.com/testcontainers/testcontainers-go"
 	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
 
 	"github.com/SadisticGG/switchyard/internal/api"
+	"github.com/SadisticGG/switchyard/internal/redisbatch"
 )
 
 // Run with: go test -tags=integration ./...  (requires Docker)
@@ -27,7 +29,9 @@ func TestRedisExact(t *testing.T) {
 	opts, _ := redis.ParseURL(uri)
 	client := redis.NewClient(opts)
 	defer client.Close()
-	s := NewRedisExact(client)
+	batch := redisbatch.New(client, redisbatch.Options{})
+	t.Cleanup(batch.Close)
+	s := NewRedisExact(batch)
 
 	if e, err := s.Get(ctx, "k"); err != nil || e != nil {
 		t.Fatalf("miss = %v, %v", e, err)

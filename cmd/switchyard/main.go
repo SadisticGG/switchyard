@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/SadisticGG/switchyard/internal/keys"
 	"github.com/SadisticGG/switchyard/internal/limits"
 	"github.com/SadisticGG/switchyard/internal/provider"
+	"github.com/SadisticGG/switchyard/internal/redisbatch"
 	"github.com/SadisticGG/switchyard/internal/router"
 	"github.com/SadisticGG/switchyard/internal/server"
 	"github.com/SadisticGG/switchyard/internal/storage/postgres"
@@ -101,6 +103,13 @@ func run() error {
 		return err
 	}
 
+	if st.batch != nil {
+		metrics.RegisterCounterFunc("redis_pipelines_total", "Redis pipelines sent for limits, budgets and the exact cache.",
+			func() float64 { b, _ := st.batch.Stats(); return float64(b) })
+		metrics.RegisterCounterFunc("redis_pipelined_commands_total", "Redis commands sent in those pipelines.",
+			func() float64 { _, c := st.batch.Stats(); return float64(c) })
+	}
+
 	recorder := usage.NewRecorder(st.usage, logger, usage.RecorderOptions{})
 	metrics.RegisterCounterFunc("usage_events_dropped_total",
 		"Usage events dropped because the write buffer was full.",
@@ -136,6 +145,10 @@ func run() error {
 		Handler:           server.New(opts),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+	}
+
+	if cfg.Server.DebugAddr != "" {
+		go serveDebug(cfg.Server.DebugAddr, logger)
 	}
 
 	errCh := make(chan error, 1)
@@ -202,6 +215,7 @@ type storage struct {
 	readyChecks map[string]func(context.Context) error
 	db          *postgres.DB  // nil without PostgreSQL
 	redis       *redis.Client // nil without Redis
+	batch       *redisbatch.Batcher
 }
 
 func (s *storage) close() {
@@ -242,9 +256,13 @@ func openStorage(ctx context.Context, cfg *config.Config, logger *slog.Logger) (
 			st.close()
 			return nil, fmt.Errorf("redis: %w", err)
 		}
-		st.limiter = limits.NewRedisRateLimiter(client)
-		st.budget = limits.NewRedisBudget(client, spendSource)
-		st.closers = append(st.closers, func() { _ = client.Close() })
+		// Limits, budgets and the exact cache share pipelines: one round
+		// trip carries the commands of every request in flight.
+		batch := redisbatch.New(client, redisbatch.Options{})
+		st.limiter = limits.NewRedisRateLimiter(batch)
+		st.budget = limits.NewRedisBudget(batch, spendSource)
+		st.closers = append(st.closers, func() { _ = client.Close() }, batch.Close) // batch closes first
+		st.batch = batch
 		st.redis = client
 		st.readyChecks["redis"] = func(ctx context.Context) error { return client.Ping(ctx).Err() }
 		logger.Info("limits: redis", "addr", cfg.Storage.RedisAddr)
@@ -266,7 +284,7 @@ func buildCache(ctx context.Context, cfg *config.Config, st *storage, metrics *t
 	}
 	if cc.Exact.Enabled {
 		if st.redis != nil {
-			o.Exact = cache.NewRedisExact(st.redis)
+			o.Exact = cache.NewRedisExact(st.batch)
 		} else {
 			o.Exact = cache.NewMemoryExact(cc.Exact.MaxEntries)
 		}
@@ -323,5 +341,21 @@ func purgeLoop(ctx context.Context, sc *postgres.SemanticCache, logger *slog.Log
 				logger.Info("semantic cache purged", "rows", n)
 			}
 		}
+	}
+}
+
+// serveDebug exposes the Go profiler on its own listener, away from the
+// public mux, for diagnosing CPU and memory use in a running gateway.
+func serveDebug(addr string, logger *slog.Logger) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	logger.Warn("profiler listening", "addr", addr)
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	if err := srv.ListenAndServe(); err != nil {
+		logger.Error("profiler", "error", err)
 	}
 }

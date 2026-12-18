@@ -1,0 +1,18 @@
+Switchyard {{ .Chart.AppVersion }} is installed as "{{ .Release.Name }}".
+
+Gateway (OpenAI-compatible API):
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "switchyard.fullname" . }} 8080:{{ .Values.service.port }}
+  curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+{{- if and .Values.config.auth .Values.config.auth.enabled }}
+    -H "Authorization: Bearer $API_KEY" \
+{{- end }}
+    -d '{"model":"{{ (index .Values.config.models 0).name }}","messages":[{"role":"user","content":"hi"}]}'
+{{- if .Values.console.enabled }}
+
+Admin console:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "switchyard.consoleName" . }} 3000:{{ .Values.console.service.port }}
+  open http://localhost:3000 and sign in with the gateway's admin token
+{{- if not (and .Values.config.auth .Values.config.auth.enabled) }}
+  (the admin API is off until config.auth.enabled is true and SWITCHYARD_ADMIN_TOKEN is set)
+{{- end }}
+{{- end }}

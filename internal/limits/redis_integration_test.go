@@ -8,8 +8,11 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
 	"github.com/testcontainers/testcontainers-go"
 	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
+
+	"github.com/SadisticGG/switchyard/internal/redisbatch"
 )
 
 // Run with: go test -tags=integration ./...  (requires Docker)
@@ -36,7 +39,7 @@ func newRedis(t *testing.T) *redis.Client {
 
 func TestRedisRateLimiter(t *testing.T) {
 	ctx := context.Background()
-	l := NewRedisRateLimiter(newRedis(t))
+	l := NewRedisRateLimiter(redisbatch.Direct{Client: newRedis(t)})
 	now := time.Date(2026, 12, 14, 10, 0, 45, 0, time.UTC)
 	l.now = func() time.Time { return now }
 
@@ -64,8 +67,10 @@ func TestRedisBudget(t *testing.T) {
 		loads++
 		return 1000, nil
 	}
-	b1 := NewRedisBudget(client, source)
-	b2 := NewRedisBudget(client, source) // a second gateway instance
+	batch := redisbatch.New(client, redisbatch.Options{})
+	t.Cleanup(batch.Close)
+	b1 := NewRedisBudget(batch, source)
+	b2 := NewRedisBudget(redisbatch.Direct{Client: client}, source) // a second gateway instance, unbatched
 
 	_ = b1.Add(ctx, "k", 5) // no counter yet: ignored
 	if v, err := b1.Spent(ctx, "k"); err != nil || v != 1000 {
