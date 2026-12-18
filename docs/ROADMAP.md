@@ -34,7 +34,7 @@ Each milestone ends with green CI, updated docs and something you can demo.
 - Per-key isolation, `Cache-Control: no-cache / no-store`, savings in usage reports and metrics
 - Grafana cache row: hit rate, money saved, lookups, similarity distribution, embedding latency
 
-## M5 — Resilience and smart routing ✅ (current)
+## M5 — Resilience and smart routing ✅
 - Circuit breaker per provider model (consecutive failures, single half-open probe, growing pause)
 - Background health checks with panic mode
 - Retries with full-jitter backoff on the same target, per-target timeouts
@@ -42,8 +42,13 @@ Each milestone ends with green CI, updated docs and something you can demo.
 - 503 + `Retry-After` when every provider is short-circuited; `GET /admin/routing`
 - Grafana "Resilience" row; race detector and golangci-lint clean
 
-## M6 — Admin UI (Next.js)
-- Keys management, spend dashboards, request log explorer
+## M6 — Admin console ✅ (current)
+- Report API: summary, time series, breakdowns by key / model / provider, paged request log;
+  one contract test run against the in-memory and PostgreSQL implementations
+- Next.js console (App Router, Cache Components): overview dashboards, key management with budgets,
+  request log with filters, live routing state
+- Server-side gateway calls only; the admin token lives in an encrypted `httpOnly` session cookie
+- Container image (standalone output), `docker compose` service, CI job (lint, types, tests, build)
 
 ## M7 — Proof
 - k6 load tests, benchmark numbers in README (RPS, p99 overhead)

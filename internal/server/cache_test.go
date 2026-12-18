@@ -55,7 +55,7 @@ func TestCacheExactAndSemanticHits(t *testing.T) {
 	// Hits are free and record what they saved.
 	env.flush(t)
 	var hits, saved, cost int64
-	for _, e := range env.usage.Events() {
+	for _, e := range env.usage.All() {
 		if e.Cache != "" {
 			hits++
 			saved += e.SavedMicros
@@ -70,7 +70,7 @@ func TestCacheExactAndSemanticHits(t *testing.T) {
 // firstCost is the cost of the first (uncached) request.
 func firstCost(t *testing.T, env *testEnv) int64 {
 	t.Helper()
-	for _, e := range env.usage.Events() {
+	for _, e := range env.usage.All() {
 		if e.Cache == "" && e.Status == http.StatusOK {
 			return e.CostMicros
 		}
