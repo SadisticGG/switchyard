@@ -17,15 +17,18 @@ import (
 // OpenAI, Gemini (OpenAI endpoint), Ollama, vLLM, OpenRouter and others.
 // The request body is passed through as-is, with only "model" rewritten.
 type OpenAI struct {
-	name    string
-	baseURL string
-	apiKey  string
-	client  *http.Client
+	name        string
+	baseURL     string
+	apiKey      string
+	streamUsage bool
+	client      *http.Client
 }
 
-// NewOpenAI returns an OpenAI-compatible provider.
-func NewOpenAI(name, baseURL, apiKey string, client *http.Client) *OpenAI {
-	return &OpenAI{name: name, baseURL: strings.TrimRight(baseURL, "/"), apiKey: apiKey, client: client}
+// NewOpenAI returns an OpenAI-compatible provider. With streamUsage set the
+// gateway asks the upstream to append a usage chunk to every stream, and hides
+// that chunk from clients that did not ask for it themselves.
+func NewOpenAI(name, baseURL, apiKey string, streamUsage bool, client *http.Client) *OpenAI {
+	return &OpenAI{name: name, baseURL: strings.TrimRight(baseURL, "/"), apiKey: apiKey, streamUsage: streamUsage, client: client}
 }
 
 // Name implements Provider.
@@ -43,7 +46,11 @@ func (p *OpenAI) Complete(ctx context.Context, req *api.ChatRequest, model strin
 	if err != nil {
 		return nil, &Error{Provider: p.name, Message: "read response", Err: err}
 	}
-	return &Response{Body: body}, nil
+	var meta struct {
+		Usage *api.Usage `json:"usage"`
+	}
+	_ = json.Unmarshal(body, &meta) // usage is optional; the body is passed through regardless
+	return &Response{Body: body, Usage: meta.Usage}, nil
 }
 
 // Stream implements Provider.
@@ -52,11 +59,16 @@ func (p *OpenAI) Stream(ctx context.Context, req *api.ChatRequest, model string)
 	if err != nil {
 		return nil, err
 	}
-	return &openAIStream{provider: p.name, body: resp.Body, events: sse.NewReader(resp.Body)}, nil
+	return &openAIStream{
+		provider:  p.name,
+		body:      resp.Body,
+		events:    sse.NewReader(resp.Body),
+		hideUsage: p.streamUsage && !req.WantsUsage(),
+	}, nil
 }
 
 func (p *OpenAI) do(ctx context.Context, req *api.ChatRequest, model string) (*http.Response, error) {
-	body, err := req.RawWithModel(model)
+	body, err := req.UpstreamBody(model, p.streamUsage)
 	if err != nil {
 		return nil, &Error{Provider: p.name, StatusCode: http.StatusBadRequest, Message: err.Error()}
 	}
@@ -84,10 +96,14 @@ func (p *OpenAI) do(ctx context.Context, req *api.ChatRequest, model string) (*h
 }
 
 type openAIStream struct {
-	provider string
-	body     io.ReadCloser
-	events   *sse.Reader
+	provider  string
+	body      io.ReadCloser
+	events    *sse.Reader
+	hideUsage bool // drop the usage-only chunk the client did not ask for
+	usage     *api.Usage
 }
+
+func (s *openAIStream) Usage() *api.Usage { return s.usage }
 
 func (s *openAIStream) Recv() ([]byte, error) {
 	for {
@@ -112,6 +128,17 @@ func (s *openAIStream) Recv() ([]byte, error) {
 			}
 			_ = json.Unmarshal([]byte(data), &env)
 			return nil, &Error{Provider: s.provider, Message: env.Error.Message}
+		}
+
+		var meta struct {
+			Choices []json.RawMessage `json:"choices"`
+			Usage   *api.Usage        `json:"usage"`
+		}
+		if json.Unmarshal([]byte(data), &meta) == nil && meta.Usage != nil {
+			s.usage = meta.Usage
+			if len(meta.Choices) == 0 && s.hideUsage {
+				continue
+			}
 		}
 		return []byte(data), nil
 	}

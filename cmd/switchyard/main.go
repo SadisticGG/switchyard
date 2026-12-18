@@ -13,10 +13,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/SadisticGG/switchyard/internal/config"
+	"github.com/SadisticGG/switchyard/internal/keys"
+	"github.com/SadisticGG/switchyard/internal/limits"
 	"github.com/SadisticGG/switchyard/internal/provider"
 	"github.com/SadisticGG/switchyard/internal/router"
 	"github.com/SadisticGG/switchyard/internal/server"
+	"github.com/SadisticGG/switchyard/internal/storage/postgres"
+	"github.com/SadisticGG/switchyard/internal/usage"
 )
 
 func main() {
@@ -41,36 +47,51 @@ func run() error {
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
 
-	providers := make(map[string]provider.Provider, len(cfg.Providers))
-	for _, pc := range cfg.Providers {
-		if pc.APIKeyEnv != "" && pc.APIKey == "" {
-			logger.Warn("provider API key is empty", "provider", pc.Name, "env", pc.APIKeyEnv)
-		}
-		p, err := provider.New(pc)
-		if err != nil {
-			return err
-		}
-		providers[pc.Name] = p
-	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	rt, err := router.New(cfg.Models, providers, logger)
+	rt, err := buildRouter(cfg, logger)
 	if err != nil {
 		return err
 	}
 
+	st, err := openStorage(ctx, cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer st.close()
+
+	recorder := usage.NewRecorder(st.usage, logger, usage.RecorderOptions{})
+	opts := server.Options{
+		Router:   rt,
+		Logger:   logger,
+		Limiter:  st.limiter,
+		Budget:   st.budget,
+		Usage:    st.usage,
+		Recorder: recorder,
+		Pricing:  usage.NewPricing(cfg.Pricing),
+	}
+	if cfg.Auth.Enabled {
+		opts.Keys = keys.NewCache(st.keys, cfg.Auth.KeyCacheTTL)
+		opts.KeyStore = st.keys
+		opts.AdminToken = cfg.Auth.AdminToken
+		if opts.AdminToken == "" {
+			logger.Warn("admin API disabled: admin token is empty", "env", cfg.Auth.AdminTokenEnv)
+		}
+	} else {
+		logger.Warn("authentication disabled: anyone who can reach the gateway can use it")
+	}
+
 	srv := &http.Server{
 		Addr:              cfg.Server.Addr,
-		Handler:           server.New(rt, logger),
+		Handler:           server.New(opts),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("switchyard listening", "addr", cfg.Server.Addr, "providers", len(providers), "models", rt.Models())
+		logger.Info("switchyard listening", "addr", cfg.Server.Addr, "models", rt.Models(), "auth", cfg.Auth.Enabled)
 		errCh <- srv.ListenAndServe()
 	}()
 
@@ -79,12 +100,96 @@ func run() error {
 		if !errors.Is(err, http.ErrServerClosed) {
 			return err
 		}
-		return nil
 	case <-ctx.Done():
 	}
 
+	// Order matters: stop accepting requests, finish in-flight ones,
+	// then flush their usage events, then close storage (deferred).
 	logger.Info("shutting down", "timeout", cfg.Server.ShutdownTimeout.String())
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
 	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("http shutdown", "error", err)
+	}
+	if err := recorder.Close(shutdownCtx); err != nil {
+		logger.Error("flush usage events", "error", err)
+	}
+	if n := recorder.Dropped(); n > 0 {
+		logger.Warn("usage events dropped", "count", n)
+	}
+	return nil
+}
+
+func buildRouter(cfg *config.Config, logger *slog.Logger) (*router.Router, error) {
+	providers := make(map[string]provider.Provider, len(cfg.Providers))
+	for _, pc := range cfg.Providers {
+		if pc.APIKeyEnv != "" && pc.APIKey == "" {
+			logger.Warn("provider API key is empty", "provider", pc.Name, "env", pc.APIKeyEnv)
+		}
+		p, err := provider.New(pc)
+		if err != nil {
+			return nil, err
+		}
+		providers[pc.Name] = p
+	}
+	return router.New(cfg.Models, providers, logger)
+}
+
+// storage bundles the backends picked by config: PostgreSQL and Redis when
+// configured, in-memory implementations otherwise.
+type storage struct {
+	keys    keys.Store
+	usage   usage.Store
+	limiter limits.RateLimiter
+	budget  limits.Budget
+	closers []func()
+}
+
+func (s *storage) close() {
+	for i := len(s.closers) - 1; i >= 0; i-- {
+		s.closers[i]()
+	}
+}
+
+func openStorage(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*storage, error) {
+	st := &storage{}
+
+	if cfg.Storage.PostgresDSN != "" {
+		connectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		db, err := postgres.Open(connectCtx, cfg.Storage.PostgresDSN)
+		if err != nil {
+			return nil, err
+		}
+		st.keys, st.usage = db, db
+		st.closers = append(st.closers, db.Close)
+		logger.Info("storage: postgres")
+	} else {
+		st.keys, st.usage = keys.NewMemoryStore(), usage.NewMemoryStore()
+		logger.Warn("storage: in-memory, keys and usage are lost on restart")
+	}
+
+	spendSource := func(ctx context.Context, keyID string, since time.Time) (int64, error) {
+		sum, err := st.usage.Summary(ctx, keyID, since)
+		return sum.CostMicros, err
+	}
+
+	if cfg.Storage.RedisAddr != "" {
+		client := redis.NewClient(&redis.Options{Addr: cfg.Storage.RedisAddr, Password: cfg.Storage.RedisPassword})
+		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := client.Ping(pingCtx).Err(); err != nil {
+			st.close()
+			return nil, fmt.Errorf("redis: %w", err)
+		}
+		st.limiter = limits.NewRedisRateLimiter(client)
+		st.budget = limits.NewRedisBudget(client, spendSource)
+		st.closers = append(st.closers, func() { _ = client.Close() })
+		logger.Info("limits: redis", "addr", cfg.Storage.RedisAddr)
+	} else {
+		st.limiter = limits.NewMemoryRateLimiter()
+		st.budget = limits.NewMemoryBudget(spendSource)
+		logger.Info("limits: in-memory (per instance)")
+	}
+	return st, nil
 }

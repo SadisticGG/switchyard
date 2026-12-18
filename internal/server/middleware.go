@@ -15,10 +15,24 @@ const HeaderRequestID = "X-Request-ID"
 
 type ctxKey struct{}
 
+// reqInfo is filled in as a request passes through the middleware chain, so
+// the outer access-log middleware can see what inner handlers learned.
+type reqInfo struct {
+	id    string
+	keyID string
+}
+
+func infoFrom(ctx context.Context) *reqInfo {
+	info, _ := ctx.Value(ctxKey{}).(*reqInfo)
+	return info
+}
+
 // RequestIDFrom returns the request ID stored in ctx, if any.
 func RequestIDFrom(ctx context.Context) string {
-	id, _ := ctx.Value(ctxKey{}).(string)
-	return id
+	if info := infoFrom(ctx); info != nil {
+		return info.id
+	}
+	return ""
 }
 
 // requestID reuses a sane incoming X-Request-ID or generates a new one.
@@ -31,7 +45,7 @@ func requestID(next http.Handler) http.Handler {
 			id = hex.EncodeToString(b[:])
 		}
 		w.Header().Set(HeaderRequestID, id)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, id)))
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, &reqInfo{id: id})))
 	})
 }
 
@@ -69,15 +83,21 @@ func logRequests(logger *slog.Logger, next http.Handler) http.Handler {
 		if rec.status == 0 {
 			rec.status = http.StatusOK
 		}
-		logger.InfoContext(r.Context(), "request",
+		attrs := []any{
 			"request_id", RequestIDFrom(r.Context()),
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", rec.status,
 			"bytes", rec.bytes,
 			"duration_ms", time.Since(start).Milliseconds(),
-			"provider", rec.Header().Get(HeaderProvider),
-		)
+		}
+		if p := rec.Header().Get(HeaderProvider); p != "" {
+			attrs = append(attrs, "provider", p)
+		}
+		if info := infoFrom(r.Context()); info != nil && info.keyID != "" {
+			attrs = append(attrs, "key_id", info.keyID)
+		}
+		logger.InfoContext(r.Context(), "request", attrs...)
 	})
 }
 

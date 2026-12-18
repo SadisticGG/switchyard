@@ -2,7 +2,7 @@
 
 Each milestone ends with green CI, updated docs and something you can demo.
 
-## M1 — Core proxy ✅ (current)
+## M1 — Core proxy ✅ (v0.1.0)
 - OpenAI-compatible `POST /v1/chat/completions` and `GET /v1/models`
 - Providers: OpenAI-compatible (OpenAI, Gemini, Ollama, vLLM, OpenRouter...), Anthropic, mock
 - Streaming (SSE) with on-the-fly Anthropic → OpenAI translation
@@ -11,11 +11,12 @@ Each milestone ends with green CI, updated docs and something you can demo.
 - Structured logs (slog), request IDs, panic recovery, graceful shutdown
 - Unit + end-to-end tests, Dockerfile, GitHub Actions CI
 
-## M2 — Keys, usage and money
+## M2 — Keys, usage and money ✅ (current)
 - Virtual API keys (hashed, stored in PostgreSQL), per-key allowed models
-- Token usage and cost accounting per request (price table in config)
-- Budgets per key (monthly USD cap) and rate limits (Redis token bucket)
-- DB migrations, repository layer, integration tests with testcontainers
+- Token usage and cost accounting per request, streams included (price table in config)
+- Budgets per key (monthly USD cap) and rate limits (Redis fixed window)
+- Admin API for keys and usage reports
+- Embedded migrations, integration tests with testcontainers, docker compose stack
 
 ## M3 — Observability
 - Prometheus metrics: requests, latency, time-to-first-token, tokens, cost, fallbacks

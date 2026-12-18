@@ -35,7 +35,7 @@ func TestOpenAICompletePassesBodyThrough(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := NewOpenAI("openai", srv.URL+"/v1/", "sk-test", srv.Client())
+	p := NewOpenAI("openai", srv.URL+"/v1/", "sk-test", true, srv.Client())
 	req := mustRequest(t, `{"model":"alias","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}`)
 	resp, err := p.Complete(context.Background(), req, "gpt-x")
 	if err != nil {
@@ -56,7 +56,7 @@ func TestOpenAIStream(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := NewOpenAI("openai", srv.URL, "", srv.Client())
+	p := NewOpenAI("openai", srv.URL, "", true, srv.Client())
 	s, err := p.Stream(context.Background(), mustRequest(t, `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`), "m")
 	if err != nil {
 		t.Fatal(err)
@@ -95,7 +95,7 @@ func TestOpenAIErrorClassification(t *testing.T) {
 			w.WriteHeader(tt.status)
 			_, _ = io.WriteString(w, `{"error":{"message":"nope"}}`)
 		}))
-		p := NewOpenAI("openai", srv.URL, "", srv.Client())
+		p := NewOpenAI("openai", srv.URL, "", true, srv.Client())
 		_, err := p.Complete(context.Background(), mustRequest(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`), "m")
 		srv.Close()
 
@@ -114,9 +114,64 @@ func TestTransportErrorIsRetryable(t *testing.T) {
 	url := srv.URL
 	srv.Close() // nothing listens any more
 
-	p := NewOpenAI("openai", url, "", http.DefaultClient)
+	p := NewOpenAI("openai", url, "", true, http.DefaultClient)
 	_, err := p.Complete(context.Background(), mustRequest(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`), "m")
 	if !IsRetryable(err) {
 		t.Errorf("err = %v, want retryable", err)
+	}
+}
+
+func TestOpenAIUsage(t *testing.T) {
+	var sentOptions []any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sentOptions = append(sentOptions, body["stream_options"])
+		if body["stream"] != true {
+			_, _ = io.WriteString(w, `{"id":"x","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}`)
+			return
+		}
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\n"+
+			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6,\"total_tokens\":11}}\n\n"+
+			"data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	p := NewOpenAI("openai", srv.URL, "", true, srv.Client())
+	ctx := context.Background()
+
+	resp, err := p.Complete(ctx, mustRequest(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`), "m")
+	if err != nil || resp.Usage == nil || resp.Usage.TotalTokens != 7 {
+		t.Fatalf("non-stream usage = %+v, %v", resp, err)
+	}
+
+	countChunks := func(body string) (int, *api.Usage) {
+		s, err := p.Stream(ctx, mustRequest(t, body), "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		n := 0
+		for {
+			if _, err := s.Recv(); errors.Is(err, io.EOF) {
+				return n, s.Usage()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			n++
+		}
+	}
+
+	// Client did not ask for usage: the gateway asks for it, then hides the usage chunk.
+	n, u := countChunks(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if n != 1 || u == nil || u.TotalTokens != 11 {
+		t.Errorf("hidden usage: chunks=%d usage=%+v", n, u)
+	}
+	// Client asked for usage: the chunk is forwarded.
+	n, _ = countChunks(`{"model":"m","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`)
+	if n != 2 {
+		t.Errorf("requested usage: chunks=%d, want 2", n)
+	}
+	if opts, ok := sentOptions[1].(map[string]any); !ok || opts["include_usage"] != true {
+		t.Errorf("upstream stream_options = %v", sentOptions[1])
 	}
 }

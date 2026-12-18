@@ -37,7 +37,7 @@ func (p *Mock) Complete(ctx context.Context, req *api.ChatRequest, model string)
 		return nil, &Error{Provider: p.name, Err: err}
 	}
 	reply := p.reply(req)
-	prompt, completion := countWords(req), len(strings.Fields(reply))
+	usage := mockUsage(req, reply)
 	body, err := json.Marshal(api.ChatResponse{
 		ID:      "mock-" + model,
 		Object:  "chat.completion",
@@ -47,12 +47,18 @@ func (p *Mock) Complete(ctx context.Context, req *api.ChatRequest, model string)
 			Message:      api.ResponseMessage{Role: "assistant", Content: reply},
 			FinishReason: "stop",
 		}},
-		Usage: &api.Usage{PromptTokens: prompt, CompletionTokens: completion, TotalTokens: prompt + completion},
+		Usage: usage,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Response{Body: body}, nil
+	return &Response{Body: body, Usage: usage}, nil
+}
+
+// mockUsage counts words as tokens: good enough to exercise billing.
+func mockUsage(req *api.ChatRequest, reply string) *api.Usage {
+	prompt, completion := countWords(req), len(strings.Fields(reply))
+	return &api.Usage{PromptTokens: prompt, CompletionTokens: completion, TotalTokens: prompt + completion}
 }
 
 // Stream implements Provider.
@@ -61,22 +67,29 @@ func (p *Mock) Stream(ctx context.Context, req *api.ChatRequest, model string) (
 		return nil, err
 	}
 	created := time.Now().Unix()
-	chunk := func(d api.Delta, finish *string) []byte {
+	reply := p.reply(req)
+	usage := mockUsage(req, reply)
+	chunk := func(d api.Delta, finish *string, u *api.Usage) []byte {
 		b, _ := json.Marshal(api.ChatChunk{
 			ID: "mock-" + model, Object: "chat.completion.chunk", Created: created, Model: model,
 			Choices: []api.ChunkChoice{{Delta: d, FinishReason: finish}},
+			Usage:   u,
 		})
 		return b
 	}
 
-	chunks := [][]byte{chunk(api.Delta{Role: "assistant"}, nil)}
-	for _, word := range strings.SplitAfter(p.reply(req), " ") {
-		chunks = append(chunks, chunk(api.Delta{Content: word}, nil))
+	chunks := [][]byte{chunk(api.Delta{Role: "assistant"}, nil, nil)}
+	for _, word := range strings.SplitAfter(reply, " ") {
+		chunks = append(chunks, chunk(api.Delta{Content: word}, nil, nil))
 	}
 	stop := "stop"
-	chunks = append(chunks, chunk(api.Delta{}, &stop))
+	var final *api.Usage
+	if req.WantsUsage() {
+		final = usage
+	}
+	chunks = append(chunks, chunk(api.Delta{}, &stop, final))
 
-	return &mockStream{ctx: ctx, provider: p.name, latency: p.latency, chunks: chunks}, nil
+	return &mockStream{ctx: ctx, provider: p.name, latency: p.latency, chunks: chunks, usage: usage}, nil
 }
 
 func (p *Mock) fail() error {
@@ -110,7 +123,10 @@ type mockStream struct {
 	provider string
 	latency  time.Duration
 	chunks   [][]byte
+	usage    *api.Usage
 }
+
+func (s *mockStream) Usage() *api.Usage { return s.usage }
 
 func (s *mockStream) Recv() ([]byte, error) {
 	if len(s.chunks) == 0 {

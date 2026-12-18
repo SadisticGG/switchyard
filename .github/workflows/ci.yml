@@ -23,6 +23,17 @@ jobs:
       - name: Coverage summary
         run: go tool cover -func=coverage.out | tail -n 1
 
+  integration:
+    # PostgreSQL and Redis in real containers via testcontainers.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Integration tests
+        run: go test -race -tags=integration ./internal/storage/... ./internal/limits/...
+
   lint:
     runs-on: ubuntu-latest
     steps:

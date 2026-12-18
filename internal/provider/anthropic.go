@@ -158,7 +158,7 @@ func (p *Anthropic) Complete(ctx context.Context, req *api.ChatRequest, model st
 	if err != nil {
 		return nil, err
 	}
-	return &Response{Body: body}, nil
+	return &Response{Body: body, Usage: out.Usage}, nil
 }
 
 // Stream implements Provider.
@@ -168,11 +168,12 @@ func (p *Anthropic) Stream(ctx context.Context, req *api.ChatRequest, model stri
 		return nil, err
 	}
 	return &anthropicStream{
-		provider: p.name,
-		body:     resp.Body,
-		events:   sse.NewReader(resp.Body),
-		created:  p.now().Unix(),
-		model:    model,
+		provider:     p.name,
+		body:         resp.Body,
+		events:       sse.NewReader(resp.Body),
+		created:      p.now().Unix(),
+		model:        model,
+		includeUsage: req.WantsUsage(),
 	}, nil
 }
 
@@ -220,16 +221,33 @@ func finishReason(stop string) string {
 //
 //	message_start       → chunk with delta.role = "assistant"
 //	content_block_delta → chunk with delta.content
-//	message_delta       → chunk with finish_reason
+//	message_delta       → chunk with finish_reason (and usage, if the client asked)
 //	message_stop        → io.EOF
 type anthropicStream struct {
-	provider string
-	body     io.ReadCloser
-	events   *sse.Reader
-	id       string
-	model    string
-	created  int64
-	done     bool
+	provider     string
+	body         io.ReadCloser
+	events       *sse.Reader
+	id           string
+	model        string
+	created      int64
+	done         bool
+	includeUsage bool
+	usage        *api.Usage
+}
+
+func (s *anthropicStream) Usage() *api.Usage { return s.usage }
+
+func (s *anthropicStream) setUsage(input, output int) {
+	if s.usage == nil {
+		s.usage = &api.Usage{}
+	}
+	if input > 0 {
+		s.usage.PromptTokens = input
+	}
+	if output > 0 {
+		s.usage.CompletionTokens = output
+	}
+	s.usage.TotalTokens = s.usage.PromptTokens + s.usage.CompletionTokens
 }
 
 func (s *anthropicStream) Recv() ([]byte, error) {
@@ -251,6 +269,9 @@ func (s *anthropicStream) Recv() ([]byte, error) {
 				Message struct {
 					ID    string `json:"id"`
 					Model string `json:"model"`
+					Usage struct {
+						InputTokens int `json:"input_tokens"`
+					} `json:"usage"`
 				} `json:"message"`
 			}
 			if err := json.Unmarshal([]byte(ev.Data), &p); err != nil {
@@ -260,7 +281,8 @@ func (s *anthropicStream) Recv() ([]byte, error) {
 			if p.Message.Model != "" {
 				s.model = p.Message.Model
 			}
-			return s.chunk(api.Delta{Role: "assistant"}, nil)
+			s.setUsage(p.Message.Usage.InputTokens, 0)
+			return s.chunk(api.Delta{Role: "assistant"}, nil, nil)
 
 		case "content_block_delta":
 			var p struct {
@@ -275,19 +297,28 @@ func (s *anthropicStream) Recv() ([]byte, error) {
 			if p.Delta.Type != "text_delta" {
 				continue
 			}
-			return s.chunk(api.Delta{Content: p.Delta.Text}, nil)
+			return s.chunk(api.Delta{Content: p.Delta.Text}, nil, nil)
 
 		case "message_delta":
 			var p struct {
 				Delta struct {
 					StopReason string `json:"stop_reason"`
 				} `json:"delta"`
+				Usage struct {
+					InputTokens  int `json:"input_tokens"`
+					OutputTokens int `json:"output_tokens"`
+				} `json:"usage"`
 			}
 			if err := json.Unmarshal([]byte(ev.Data), &p); err != nil {
 				return nil, s.decodeErr(err)
 			}
+			s.setUsage(p.Usage.InputTokens, p.Usage.OutputTokens)
 			fr := finishReason(p.Delta.StopReason)
-			return s.chunk(api.Delta{}, &fr)
+			var usage *api.Usage
+			if s.includeUsage {
+				usage = s.usage
+			}
+			return s.chunk(api.Delta{}, &fr, usage)
 
 		case "message_stop":
 			s.done = true
@@ -306,13 +337,14 @@ func (s *anthropicStream) Recv() ([]byte, error) {
 	}
 }
 
-func (s *anthropicStream) chunk(delta api.Delta, finish *string) ([]byte, error) {
+func (s *anthropicStream) chunk(delta api.Delta, finish *string, usage *api.Usage) ([]byte, error) {
 	return json.Marshal(api.ChatChunk{
 		ID:      s.id,
 		Object:  "chat.completion.chunk",
 		Created: s.created,
 		Model:   s.model,
 		Choices: []api.ChunkChoice{{Delta: delta, FinishReason: finish}},
+		Usage:   usage,
 	})
 }
 

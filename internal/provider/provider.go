@@ -26,13 +26,17 @@ type Provider interface {
 
 // Response is a completed, OpenAI-formatted chat completion.
 type Response struct {
-	Body []byte
+	Body  []byte
+	Usage *api.Usage // nil if the provider did not report usage
 }
 
 // Stream yields OpenAI-formatted chunk JSON payloads.
 type Stream interface {
 	// Recv returns the next chunk, or io.EOF when the completion is finished.
 	Recv() ([]byte, error)
+	// Usage returns the token usage seen so far; complete once Recv returned io.EOF.
+	// It is nil if the provider did not report usage.
+	Usage() *api.Usage
 	Close() error
 }
 
@@ -112,7 +116,7 @@ func New(cfg config.Provider) (Provider, error) {
 	}
 	switch cfg.Type {
 	case config.TypeOpenAI:
-		return NewOpenAI(cfg.Name, cfg.BaseURL, cfg.APIKey, client), nil
+		return NewOpenAI(cfg.Name, cfg.BaseURL, cfg.APIKey, !cfg.DisableStreamUsage, client), nil
 	case config.TypeAnthropic:
 		return NewAnthropic(cfg.Name, cfg.BaseURL, cfg.APIKey, cfg.DefaultMaxTokens, client), nil
 	case config.TypeMock:
