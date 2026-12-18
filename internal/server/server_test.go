@@ -71,7 +71,7 @@ func newTestEnv(t *testing.T, auth bool, configure ...func(*Options)) *testEnv {
 		{Name: "down", Targets: []config.Target{{Provider: "flaky", Model: "big"}}},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	rt, err := router.New(models, providers, logger)
+	rt, err := router.New(models, providers, logger, router.WithDirectModels([]string{"broken/x"}))
 	if err != nil {
 		t.Fatal(err)
 	}

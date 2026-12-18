@@ -200,7 +200,12 @@ func buildRouter(cfg *config.Config, logger *slog.Logger) (*router.Router, error
 		}
 		providers[pc.Name] = p
 	}
-	return router.New(cfg.Models, providers, logger, router.WithProviderConfig(cfg.Providers))
+	priced := make([]string, len(cfg.Pricing))
+	for i, p := range cfg.Pricing {
+		priced[i] = p.Provider + "/" + p.Model
+	}
+	return router.New(cfg.Models, providers, logger,
+		router.WithProviderConfig(cfg.Providers), router.WithDirectModels(priced))
 }
 
 // storage bundles the backends picked by config: PostgreSQL and Redis when

@@ -83,7 +83,13 @@ type Router struct {
 
 	mu       sync.Mutex
 	breakers map[string]*Breaker // by "provider/model", shared by every route
-	direct   map[string]*target  // "provider/model" addressed without an alias
+
+	// direct holds the targets addressable as "provider/model" without an
+	// alias. Read-only after New.
+	direct map[string]*target
+	// extra lists provider models that may be addressed directly besides the
+	// aliases' targets. Read-only after New.
+	extra []string
 }
 
 type upstream struct {
@@ -132,6 +138,12 @@ func WithProviderConfig(providers []config.Provider) Option {
 			}
 		}
 	}
+}
+
+// WithDirectModels allows addressing these "provider/model" names directly, in
+// addition to the models the aliases point at.
+func WithDirectModels(names []string) Option {
+	return func(r *Router) { r.extra = names }
 }
 
 // WithClock replaces time.Now and the backoff sleep, for tests.
@@ -192,8 +204,23 @@ func New(models []config.Model, providers map[string]provider.Provider, logger *
 			})
 		}
 		r.routes[m.Name] = rt
+		for _, t := range rt.targets {
+			r.allowDirect(t.up, t.model)
+		}
+	}
+	for _, name := range r.extra {
+		if p, model, ok := strings.Cut(name, "/"); ok && model != "" && r.upstreams[p] != nil {
+			r.allowDirect(r.upstreams[p], model)
+		}
 	}
 	return r, nil
+}
+
+func (r *Router) allowDirect(up *upstream, model string) {
+	name := up.p.Name() + "/" + model
+	if r.direct[name] == nil {
+		r.direct[name] = &target{up: up, model: model, weight: 1, breaker: r.breaker(up, model)}
+	}
 }
 
 // breaker returns the breaker of a provider model, creating it on first use.
@@ -218,28 +245,16 @@ func (r *Router) breaker(up *upstream, model string) *Breaker {
 }
 
 // lookup returns the route for a model name. Besides configured aliases,
-// "provider/model" addresses a provider's model directly, as a one-target route.
+// "provider/model" addresses a provider's model directly, as a one-target
+// route. Only configured models qualify: an arbitrary name could be a model
+// without a price, which budgets cannot see, and each new name would leave a
+// breaker in memory for good.
 func (r *Router) lookup(model string) (*route, error) {
 	if rt, ok := r.routes[model]; ok {
 		return rt, nil
 	}
-	if name, upstreamModel, ok := strings.Cut(model, "/"); ok && upstreamModel != "" {
-		if up, ok := r.upstreams[name]; ok {
-			r.mu.Lock()
-			t, ok := r.direct[model]
-			r.mu.Unlock()
-			if !ok {
-				t = &target{up: up, model: upstreamModel, weight: 1, breaker: r.breaker(up, upstreamModel)}
-				r.mu.Lock()
-				if existing, ok := r.direct[model]; ok {
-					t = existing
-				} else {
-					r.direct[model] = t
-				}
-				r.mu.Unlock()
-			}
-			return &route{name: model, strategy: config.StrategyFallback, retry: config.Retry{MaxAttempts: 1}, targets: []*target{t}}, nil
-		}
+	if t, ok := r.direct[model]; ok {
+		return &route{name: model, strategy: config.StrategyFallback, retry: config.Retry{MaxAttempts: 1}, targets: []*target{t}}, nil
 	}
 	return nil, fmt.Errorf("%w: %q", ErrUnknownModel, model)
 }
