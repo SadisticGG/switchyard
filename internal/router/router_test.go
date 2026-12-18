@@ -3,10 +3,12 @@ package router
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,27 +22,35 @@ import (
 	"github.com/SadisticGG/switchyard/internal/provider"
 )
 
-// fakeProvider fails with err (if set) and records calls.
+// fakeProvider fails with err (if set) and records calls. When fn is set it
+// decides instead, given the 1-based call number.
 type fakeProvider struct {
 	name  string
 	err   error
+	fn    func(ctx context.Context, call int) error
 	calls []string
 }
 
 func (f *fakeProvider) Name() string { return f.name }
 
-func (f *fakeProvider) Complete(_ context.Context, _ *api.ChatRequest, model string) (*provider.Response, error) {
+func (f *fakeProvider) call(ctx context.Context, model string) error {
 	f.calls = append(f.calls, model)
-	if f.err != nil {
-		return nil, f.err
+	if f.fn != nil {
+		return f.fn(ctx, len(f.calls))
+	}
+	return f.err
+}
+
+func (f *fakeProvider) Complete(ctx context.Context, _ *api.ChatRequest, model string) (*provider.Response, error) {
+	if err := f.call(ctx, model); err != nil {
+		return nil, err
 	}
 	return &provider.Response{Body: []byte(f.name)}, nil
 }
 
-func (f *fakeProvider) Stream(_ context.Context, _ *api.ChatRequest, model string) (provider.Stream, error) {
-	f.calls = append(f.calls, model)
-	if f.err != nil {
-		return nil, f.err
+func (f *fakeProvider) Stream(ctx context.Context, _ *api.ChatRequest, model string) (provider.Stream, error) {
+	if err := f.call(ctx, model); err != nil {
+		return nil, err
 	}
 	return nil, nil
 }
@@ -143,6 +153,10 @@ func TestResolve(t *testing.T) {
 type recordingObserver struct {
 	attempts  []string // provider:outcome
 	fallbacks []string // model<-provider
+	retries   []string // provider
+	skips     []string // provider:reason
+	breakers  []string // provider/model:state
+	health    []string // provider:healthy
 }
 
 func (o *recordingObserver) ObserveAttempt(p string, _ time.Duration, err error) {
@@ -157,12 +171,37 @@ func (o *recordingObserver) ObserveFallback(model, from string) {
 	o.fallbacks = append(o.fallbacks, model+"<-"+from)
 }
 
+func (o *recordingObserver) ObserveRetry(p string) { o.retries = append(o.retries, p) }
+
+func (o *recordingObserver) ObserveSkip(p, reason string) { o.skips = append(o.skips, p+":"+reason) }
+
+func (o *recordingObserver) ObserveBreakerState(p, model, state string) {
+	o.breakers = append(o.breakers, p+"/"+model+":"+state)
+}
+
+func (o *recordingObserver) ObserveHealth(p string, healthy bool) {
+	o.health = append(o.health, fmt.Sprintf("%s:%v", p, healthy))
+}
+
+var (
+	exporterOnce sync.Once
+	exporter     *tracetest.InMemoryExporter
+)
+
+// spanExporter installs one in-memory tracer provider for the whole test
+// binary and empties it. The global provider only delegates to the first one
+// ever set, so swapping providers per test would lose spans under -count=N.
+func spanExporter() *tracetest.InMemoryExporter {
+	exporterOnce.Do(func() {
+		exporter = tracetest.NewInMemoryExporter()
+		otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter)))
+	})
+	exporter.Reset()
+	return exporter
+}
+
 func TestObserverAndSpans(t *testing.T) {
-	exporter := tracetest.NewInMemoryExporter()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
-	prev := otel.GetTracerProvider()
-	otel.SetTracerProvider(tp)
-	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+	exporter := spanExporter()
 
 	a := &fakeProvider{name: "a", err: &provider.Error{Provider: "a", StatusCode: 503}}
 	b := &fakeProvider{name: "b"}
@@ -191,7 +230,7 @@ func TestObserverAndSpans(t *testing.T) {
 	}
 	attrs := map[string]string{}
 	for _, kv := range spans[1].Attributes {
-		attrs[string(kv.Key)] = kv.Value.Emit()
+		attrs[string(kv.Key)] = kv.Value.String()
 	}
 	if attrs["gen_ai.provider.name"] != "b" || attrs["switchyard.model_alias"] != "alias" || attrs["switchyard.attempt"] != "2" {
 		t.Errorf("span attributes = %v", attrs)

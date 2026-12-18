@@ -26,7 +26,7 @@ Each milestone ends with green CI, updated docs and something you can demo.
 - Grafana dashboard provisioned in the `docker compose` stack (Prometheus, Grafana, Jaeger)
 - Chaos options for the mock provider (random latency and failures) and a load generator
 
-## M4 — Caching ✅ (current)
+## M4 — Caching ✅
 - Exact-match response cache (Redis or memory), canonical request fingerprints
 - Semantic cache: embeddings (OpenAI-compatible or offline mock) + pgvector HNSW with filtered
   iterative scans; only the last user message is matched fuzzily
@@ -34,10 +34,13 @@ Each milestone ends with green CI, updated docs and something you can demo.
 - Per-key isolation, `Cache-Control: no-cache / no-store`, savings in usage reports and metrics
 - Grafana cache row: hit rate, money saved, lookups, similarity distribution, embedding latency
 
-## M5 — Resilience and smart routing
-- Circuit breaker per provider, active health checks
-- Retries with jittered backoff, per-target timeouts
-- Weighted and latency-based load balancing
+## M5 — Resilience and smart routing ✅ (current)
+- Circuit breaker per provider model (consecutive failures, single half-open probe, growing pause)
+- Background health checks with panic mode
+- Retries with full-jitter backoff on the same target, per-target timeouts
+- Strategies: fallback, weighted, latency (EWMA with re-measurement)
+- 503 + `Retry-After` when every provider is short-circuited; `GET /admin/routing`
+- Grafana "Resilience" row; race detector and golangci-lint clean
 
 ## M6 — Admin UI (Next.js)
 - Keys management, spend dashboards, request log explorer

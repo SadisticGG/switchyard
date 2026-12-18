@@ -11,6 +11,9 @@ providers:
     type: openai
     api_key_env: OPENAI_API_KEY
     timeout: 30s
+    # Defaults shown. The breaker is per provider model and always on unless disabled.
+    circuit_breaker: { failure_threshold: 5, open_timeout: 30s, max_open_timeout: 5m }
+    health_check: { interval: 15s }   # GET /models; costs no tokens. Off when interval is 0.
 
   - name: anthropic
     type: anthropic
@@ -29,8 +32,9 @@ providers:
 models:
   # Clients ask for "smart"; the gateway tries each target in order.
   - name: smart
+    retry: { max_attempts: 2, initial_backoff: 200ms }   # retry 5xx/timeouts once before falling back
     targets:
-      - { provider: anthropic, model: claude-sonnet-5-5 }
+      - { provider: anthropic, model: claude-sonnet-5-5, timeout: 60s }
       - { provider: openai,    model: gpt-4o }
 
   - name: cheap
@@ -38,6 +42,13 @@ models:
       - { provider: gemini,    model: gemini-2.5-flash }
       - { provider: anthropic, model: claude-haiku-5-5 }
       - { provider: local,     model: llama3.2 }
+
+  # Strategies: fallback (default, config order), weighted, latency.
+  - name: spread                     # split load between two accounts' rate limits
+    strategy: weighted
+    targets:
+      - { provider: openai, model: gpt-4o-mini, weight: 3 }
+      - { provider: gemini, model: gemini-2.5-flash, weight: 1 }
 
 # Response cache. Exact matches go to Redis (memory without it), semantic
 # matches to PostgreSQL with pgvector (memory without it).

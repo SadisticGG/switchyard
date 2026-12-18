@@ -35,9 +35,12 @@ type testEnv struct {
 	active   *sync.WaitGroup // requests still inside a handler
 }
 
-// settle waits for background cache writes.
+// settle waits for background cache writes. A handler may still be storing
+// its stream after the client read [DONE], so wait for the handlers first:
+// Close must not start waiting while a write is being added.
 func (e *testEnv) settle(t *testing.T) {
 	t.Helper()
+	e.active.Wait()
 	if err := e.cache.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -500,5 +503,51 @@ func TestReadiness(t *testing.T) {
 				t.Errorf("checks = %v", got.Checks)
 			}
 		})
+	}
+}
+
+// Once the only provider's breaker is open the gateway answers 503 with
+// Retry-After without calling upstream, and the admin API shows why.
+func TestOpenBreakerReturns503(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rt, err := router.New([]config.Model{{Name: "demo", Targets: []config.Target{{Provider: "down", Model: "m"}}}},
+		map[string]provider.Provider{"down": provider.NewMock("down", 0, http.StatusServiceUnavailable)}, logger,
+		router.WithProviderConfig([]config.Provider{{Name: "down", CircuitBreaker: config.CircuitBreaker{
+			FailureThreshold: 2, OpenTimeout: 30 * time.Second, MaxOpenTimeout: time.Minute,
+		}}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks := keys.NewMemoryStore()
+	srv := httptest.NewServer(New(Options{Router: rt, Logger: logger, Keys: keys.NewCache(ks, time.Minute), KeyStore: ks, AdminToken: adminToken}))
+	t.Cleanup(srv.Close)
+	_, secret := createKey(t, &testEnv{srv: srv}, `{"name":"b"}`)
+	body := `{"model":"demo","messages":[{"role":"user","content":"hi"}]}`
+
+	for range 2 {
+		if resp := chat(t, srv, secret, body); resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("upstream failure = %d, want 502", resp.StatusCode)
+		}
+	}
+	resp := chat(t, srv, secret, body)
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "30" {
+		t.Fatalf("open breaker = %d, Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	var e struct {
+		Error struct{ Code string } `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&e)
+	if e.Error.Code != "no_available_provider" {
+		t.Errorf("error code = %q", e.Error.Code)
+	}
+
+	resp = do(t, srv, http.MethodGet, "/admin/routing", adminToken, "")
+	var st router.Status
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Providers) != 1 || len(st.Providers[0].Breakers) != 1 || st.Providers[0].Breakers[0].State != "open" ||
+		len(st.Models) != 1 || st.Models[0].Strategy != "fallback" || st.Models[0].Targets[0].Available {
+		t.Errorf("routing status = %+v", st)
 	}
 }

@@ -139,7 +139,7 @@ func send(ctx context.Context, base, key, model string, stream bool) (result, bo
 		}
 		return result{status: 0, latency: time.Since(start)}, true
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if stream && resp.StatusCode == http.StatusOK {
 		sc := bufio.NewScanner(resp.Body)
 		for sc.Scan() { // read until [DONE] so the latency covers the whole answer

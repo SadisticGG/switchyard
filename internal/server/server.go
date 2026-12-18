@@ -308,7 +308,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 		s.record(ctx, rec, target, s.writeRouteError(w, r, err), nil)
 		return
 	}
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	rc := http.NewResponseController(w)
 	setTargetHeaders(w, target)
@@ -416,6 +416,14 @@ func (s *Server) writeRouteError(w http.ResponseWriter, r *http.Request, err err
 	if errors.Is(err, router.ErrUnknownModel) {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", err.Error())
 		return http.StatusNotFound
+	}
+	var ue *router.UnavailableError
+	if errors.As(err, &ue) {
+		// Nothing was sent upstream: every provider is short-circuited.
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(ue.RetryAfter.Seconds()))))
+		s.Logger.WarnContext(r.Context(), "no available target", "model", ue.Model)
+		writeError(w, http.StatusServiceUnavailable, "upstream_error", "no_available_provider", err.Error())
+		return http.StatusServiceUnavailable
 	}
 
 	var pe *provider.Error

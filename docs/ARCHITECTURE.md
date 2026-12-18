@@ -30,7 +30,7 @@ client ────────────────────────�
 | `internal/api` | OpenAI wire types (requests, responses, chunks, errors) |
 | `internal/sse` | Minimal Server-Sent Events reader |
 | `internal/provider` | `Provider` interface, provider errors, adapters (openai, anthropic, mock) |
-| `internal/router` | Model resolution and ordered fallback |
+| `internal/router` | Model resolution, routing strategies, retries, timeouts, circuit breakers, health checks |
 | `internal/server` | HTTP handlers, middleware, auth, limit enforcement, admin API |
 | `internal/keys` | Virtual key model, generation and hashing, in-memory store, lookup cache |
 | `internal/usage` | Usage events, pricing, asynchronous batched recorder |
@@ -64,10 +64,10 @@ not touching the rest of the system.
 only while opening the stream. Once tokens reach the client, switching would produce a corrupted
 answer, so errors are reported in-stream instead.
 
-**What is retryable.** 408, 429, 5xx and transport errors move on to the next target.
-Other 4xx errors mean the request itself is wrong and are returned immediately, except
+**What is retryable.** 408, 429, 5xx, transport errors and target timeouts move on to the next
+target. Other 4xx errors mean the request itself is wrong and are returned immediately, except
 "this provider cannot represent the request" (e.g. images for a text-only translator),
-which is worth trying elsewhere.
+which is worth trying elsewhere. See "Resilience and routing (M5)" for retries on the same target.
 
 **Timeouts.** Provider HTTP clients use `ResponseHeaderTimeout`, not `Client.Timeout`:
 a long stream must not be cut off, but a provider that never answers must be.
@@ -148,6 +148,67 @@ With tracing disabled the global no-op provider makes spans essentially free.
 **Liveness vs readiness.** `/healthz` answers while the process runs; `/readyz` pings PostgreSQL
 and Redis and returns 503 with the failing check, so an orchestrator stops sending traffic
 without restarting a gateway that is only waiting for a dependency.
+
+## Resilience and routing (M5)
+
+Every request walks its alias's targets in an order the strategy picks. Before each call the
+target must pass two gates, and after it the outcome feeds them back:
+
+```
+order targets (strategy) ─▶ for each: healthy? ─▶ breaker allows? ─▶ call (timeout) ─┬─ ok ─▶ breaker closes, latency EWMA updated
+                                 │ no              │ no                                ├─ 5xx / timeout ─▶ breaker +1 ─▶ backoff, retry same target
+                                 └─ skip ◀─────────┘                                   ├─ 429 ─▶ breaker +1 ─▶ next target
+                                                                                       └─ other 4xx ─▶ return to client
+nothing called at all ─▶ 503 + Retry-After (soonest breaker probe)
+```
+
+**Breakers count consecutive failures, per provider model.** Five 429/5xx/timeouts in a row open
+it; one success resets the count. This is Envoy's outlier detection rather than Hystrix's error
+rate over a window: it needs no minimum traffic to mean something, and "five in a row" is easy to
+explain in an incident review. It is keyed by provider *and* model because providers overload one
+model at a time; `anthropic/claude-sonnet` can be down while `anthropic/claude-haiku` is fine. Aliases
+and direct `provider/model` requests share the same breaker.
+
+**Half-open lets exactly one probe through.** After `open_timeout` the next request is the probe;
+others keep being routed elsewhere until it answers. A failed probe doubles the pause, capped at
+`max_open_timeout`, so a provider that is down for an hour gets a probe every few minutes, not every
+30 seconds. A probe whose client disconnected is released without a verdict.
+
+**Health checks are a second, independent signal.** Breakers learn only from real traffic, so a
+provider nobody routes to (a fallback that is rarely reached) could be dead without anyone knowing
+until the moment it is needed. Background `GET /models` probes cost no tokens and catch that.
+Two failures in a row take a provider out of rotation. If checks rule out *every* target of a
+route, they are ignored: Envoy calls this panic mode, and a broken health endpoint should not
+take down a gateway whose providers still answer chat requests.
+
+**Retries stay on the same target only for transient errors.** 5xx, transport errors and
+timeouts are retried up to `retry.max_attempts` with exponential backoff and full jitter
+(uniform in `[0, min(max, initial·2ⁿ)]`), so clients that failed together do not retry together.
+429 is never retried on the same target: it means "slow down", and the next target is a better use
+of the request's time. Retries check the breaker again, so a breaker that opened during a retry
+loop stops it.
+
+**A target timeout covers what can still be undone.** For a plain request it bounds the whole
+response. For a stream it bounds opening it (response headers): once tokens are flowing, falling
+back would corrupt the answer, so a slow stream is left alone. A timed-out attempt becomes a
+transport-level provider error, so it is retried, falls back and counts against the breaker like
+any other outage.
+
+**Strategies decide the order, never the set.** Every target stays in the list as a fallback.
+- `fallback`: config order.
+- `weighted`: the first target is drawn by weight among targets that are available now, so when
+  one breaker opens its share moves to the others directly instead of costing a failed hop.
+- `latency`: lowest exponentially weighted average (α = 0.3) of successful attempt time first,
+  kept separately for completions (whole answer) and streams (time to open): a slow provider
+  opens a stream quickly, and mixing the two made it look fast for completions in the live test.
+  A figure older than a minute counts as unknown and unknown sorts first, so a target that lost
+  the race gets one request to re-measure it about once a minute. Without that, a provider that
+  was slow once would never be tried again.
+
+**What was tested.** Breaker transitions, backoff values and the latency strategy run against a
+fake clock, so the tests are exact and take milliseconds. The live stack has a mock provider that
+goes down for 45 s every 4 minutes under load; the Grafana "Resilience" row shows it leave and
+rejoin rotation.
 
 ## Caching (M4)
 

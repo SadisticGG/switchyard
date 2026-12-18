@@ -185,7 +185,8 @@ func (s *MemorySemantic) Nearest(_ context.Context, contextKey string, vec []flo
 func (s *MemorySemantic) Put(_ context.Context, contextKey, _ string, vec []float32, e *Entry, ttl time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	items := append(s.contexts[contextKey], vecItem{vec: vec, entry: e, expires: s.now().Add(ttl)})
+	items := s.contexts[contextKey]
+	items = append(items, vecItem{vec: vec, entry: e, expires: s.now().Add(ttl)})
 	if len(items) > s.maxPerContext {
 		items = items[len(items)-s.maxPerContext:]
 	}

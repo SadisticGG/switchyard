@@ -76,6 +76,19 @@ func run() error {
 		return err
 	}
 	rt.WithObserver(metrics)
+	status := rt.Status()
+	for _, p := range status.Providers {
+		metrics.InitProvider(p.Name)
+		for _, b := range p.Breakers {
+			metrics.InitBreaker(p.Name, b.Model)
+		}
+	}
+	probeCtx, stopProbes := context.WithCancel(ctx)
+	waitProbes := rt.StartHealthChecks(probeCtx, cfg.Providers)
+	defer func() { stopProbes(); waitProbes() }()
+	for _, m := range status.Models {
+		logger.Info("route", "model", m.Name, "strategy", m.Strategy, "targets", len(m.Targets))
+	}
 
 	st, err := openStorage(ctx, cfg, logger)
 	if err != nil {
@@ -174,7 +187,7 @@ func buildRouter(cfg *config.Config, logger *slog.Logger) (*router.Router, error
 		}
 		providers[pc.Name] = p
 	}
-	return router.New(cfg.Models, providers, logger)
+	return router.New(cfg.Models, providers, logger, router.WithProviderConfig(cfg.Providers))
 }
 
 // storage bundles the backends picked by config: PostgreSQL and Redis when

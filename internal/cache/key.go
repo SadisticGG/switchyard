@@ -88,7 +88,7 @@ func digest(scope, kind string, v any) (string, error) {
 		return "", fmt.Errorf("cache key: %w", err)
 	}
 	h := sha256.New()
-	fmt.Fprintf(h, "v1\x00%s\x00%s\x00", kind, scope)
+	_, _ = fmt.Fprintf(h, "v1\x00%s\x00%s\x00", kind, scope)
 	h.Write(b)
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

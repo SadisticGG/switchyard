@@ -47,6 +47,11 @@ type Metrics struct {
 	cacheSaved       *prometheus.CounterVec
 	cacheSimilarity  prometheus.Histogram
 	embedDuration    *prometheus.HistogramVec
+	retries          *prometheus.CounterVec
+	skips            *prometheus.CounterVec
+	breakerState     *prometheus.GaugeVec
+	breakerChanges   *prometheus.CounterVec
+	providerHealthy  *prometheus.GaugeVec
 }
 
 // NewMetrics creates the metrics on their own registry, plus Go runtime,
@@ -121,6 +126,26 @@ func NewMetrics(version string) *Metrics {
 		Help:    "Time to embed a prompt for the semantic cache, by outcome.",
 		Buckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5},
 	}, []string{"outcome"})
+	m.retries = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace, Name: "upstream_retries_total",
+		Help: "Repeated attempts on the same target after a transient failure.",
+	}, []string{"provider"})
+	m.skips = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace, Name: "upstream_skips_total",
+		Help: "Targets passed over without a call, by reason: circuit_open, unhealthy.",
+	}, []string{"provider", "reason"})
+	m.breakerState = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace, Name: "circuit_breaker_state",
+		Help: "1 for the current state (closed, half_open, open) of each provider model's breaker.",
+	}, []string{"provider", "model", "state"})
+	m.breakerChanges = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace, Name: "circuit_breaker_transitions_total",
+		Help: "Breaker state changes, by the state entered.",
+	}, []string{"provider", "model", "state"})
+	m.providerHealthy = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace, Name: "provider_healthy",
+		Help: "1 while a provider passes its health checks, 0 while it is out of rotation.",
+	}, []string{"provider"})
 	buildInfo := prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: namespace, Name: "build_info",
 		Help:        "Always 1; labels carry the build version.",
@@ -132,6 +157,7 @@ func NewMetrics(version string) *Metrics {
 		m.httpRequests, m.httpDuration, m.httpInFlight, m.upstreamAttempts, m.upstreamDuration,
 		m.fallbacks, m.ttft, m.tokens, m.cost, m.rejections, buildInfo,
 		m.cacheLookups, m.cacheWrites, m.cacheSaved, m.cacheSimilarity, m.embedDuration,
+		m.retries, m.skips, m.breakerState, m.breakerChanges, m.providerHealthy,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	} {
@@ -188,6 +214,75 @@ func (m *Metrics) ObserveFallback(model, fromProvider string) {
 		return
 	}
 	m.fallbacks.WithLabelValues(model, fromProvider).Inc()
+}
+
+// ObserveRetry implements router.Observer.
+func (m *Metrics) ObserveRetry(providerName string) {
+	if m == nil {
+		return
+	}
+	m.retries.WithLabelValues(providerName).Inc()
+}
+
+// ObserveSkip implements router.Observer.
+func (m *Metrics) ObserveSkip(providerName, reason string) {
+	if m == nil {
+		return
+	}
+	m.skips.WithLabelValues(providerName, reason).Inc()
+}
+
+// breakerStates are the values of the state label, one-hot per breaker.
+var breakerStates = []string{"closed", "half_open", "open"}
+
+// ObserveBreakerState implements router.Observer.
+func (m *Metrics) ObserveBreakerState(providerName, model, state string) {
+	if m == nil {
+		return
+	}
+	for _, s := range breakerStates {
+		v := 0.0
+		if s == state {
+			v = 1
+		}
+		m.breakerState.WithLabelValues(providerName, model, s).Set(v)
+	}
+	m.breakerChanges.WithLabelValues(providerName, model, state).Inc()
+}
+
+// InitBreaker exports a breaker as closed before its first transition.
+func (m *Metrics) InitBreaker(providerName, model string) {
+	if m == nil {
+		return
+	}
+	for _, s := range breakerStates {
+		v := 0.0
+		if s == "closed" {
+			v = 1
+		}
+		m.breakerState.WithLabelValues(providerName, model, s).Set(v)
+	}
+}
+
+// InitProvider exports a provider as healthy before its first health check,
+// so dashboards show it from the start.
+func (m *Metrics) InitProvider(providerName string) {
+	if m == nil {
+		return
+	}
+	m.providerHealthy.WithLabelValues(providerName).Set(1)
+}
+
+// ObserveHealth implements router.Observer.
+func (m *Metrics) ObserveHealth(providerName string, healthy bool) {
+	if m == nil {
+		return
+	}
+	v := 0.0
+	if healthy {
+		v = 1
+	}
+	m.providerHealthy.WithLabelValues(providerName).Set(v)
 }
 
 // ObserveTimeToFirstToken records streaming latency to the first chunk.

@@ -175,3 +175,31 @@ func TestOpenAIUsage(t *testing.T) {
 		t.Errorf("upstream stream_options = %v", sentOptions[1])
 	}
 }
+
+func TestPing(t *testing.T) {
+	var gotPath, gotAuth, gotKey string
+	status := http.StatusOK
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotAuth, gotKey = r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("x-api-key")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"error":{"message":"overloaded"}}`))
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+
+	oa := NewOpenAI("oa", srv.URL+"/v1", "sk-test", false, srv.Client())
+	if err := oa.Ping(ctx); err != nil || gotPath != "/v1/models" || gotAuth != "Bearer sk-test" {
+		t.Errorf("openai ping: err %v, path %s, auth %q", err, gotPath, gotAuth)
+	}
+	an := NewAnthropic("an", srv.URL, "ak-test", 1024, srv.Client())
+	if err := an.Ping(ctx); err != nil || gotPath != "/v1/models" || gotKey != "ak-test" {
+		t.Errorf("anthropic ping: err %v, path %s, key %q", err, gotPath, gotKey)
+	}
+
+	status = http.StatusServiceUnavailable
+	err := oa.Ping(ctx)
+	var pe *Error
+	if !errors.As(err, &pe) || pe.StatusCode != 503 || pe.Message != "overloaded" {
+		t.Errorf("failed ping: %v", err)
+	}
+}

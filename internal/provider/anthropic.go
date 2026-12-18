@@ -126,7 +126,7 @@ func (p *Anthropic) Complete(ctx context.Context, req *api.ChatRequest, model st
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	var ar anthropicResponse
 	if err := json.NewDecoder(resp.Body).Decode(&ar); err != nil {
@@ -163,7 +163,7 @@ func (p *Anthropic) Complete(ctx context.Context, req *api.ChatRequest, model st
 
 // Stream implements Provider.
 func (p *Anthropic) Stream(ctx context.Context, req *api.ChatRequest, model string) (Stream, error) {
-	resp, err := p.do(ctx, req, model)
+	resp, err := p.do(ctx, req, model) //nolint:bodyclose // the stream owns the body and closes it in Close
 	if err != nil {
 		return nil, err
 	}
@@ -175,6 +175,14 @@ func (p *Anthropic) Stream(ctx context.Context, req *api.ChatRequest, model stri
 		model:        model,
 		includeUsage: req.WantsUsage(),
 	}, nil
+}
+
+// Ping implements Pinger with GET /v1/models, which costs no tokens.
+func (p *Anthropic) Ping(ctx context.Context) error {
+	h := http.Header{}
+	h.Set("anthropic-version", anthropicVersion)
+	h.Set("x-api-key", p.apiKey)
+	return ping(ctx, p.client, p.name, p.baseURL+"/v1/models", h)
 }
 
 func (p *Anthropic) do(ctx context.Context, req *api.ChatRequest, model string) (*http.Response, error) {
@@ -199,7 +207,7 @@ func (p *Anthropic) do(ctx context.Context, req *api.ChatRequest, model string) 
 		return nil, &Error{Provider: p.name, Message: "request failed", Err: err}
 	}
 	if resp.StatusCode/100 != 2 {
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		return nil, errorFromResponse(p.name, resp)
 	}
 	return resp, nil
