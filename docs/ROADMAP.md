@@ -18,7 +18,7 @@ Each milestone ends with green CI, updated docs and something you can demo.
 - Admin API for keys and usage reports
 - Embedded migrations, integration tests with testcontainers, docker compose stack
 
-## M3 — Observability ✅ (current)
+## M3 — Observability ✅
 - Prometheus metrics: requests, latency, time to first token, provider outcomes, fallbacks, tokens, cost, rejections
 - OpenTelemetry traces: server span, one client span per provider attempt with GenAI semantic-convention attributes,
   outgoing HTTP spans with W3C trace context; trace IDs in access logs
@@ -26,9 +26,13 @@ Each milestone ends with green CI, updated docs and something you can demo.
 - Grafana dashboard provisioned in the `docker compose` stack (Prometheus, Grafana, Jaeger)
 - Chaos options for the mock provider (random latency and failures) and a load generator
 
-## M4 — Caching
-- Exact-match response cache (Redis)
-- Semantic cache (embeddings + pgvector) with similarity threshold
+## M4 — Caching ✅ (current)
+- Exact-match response cache (Redis or memory), canonical request fingerprints
+- Semantic cache: embeddings (OpenAI-compatible or offline mock) + pgvector HNSW with filtered
+  iterative scans; only the last user message is matched fuzzily
+- Streamed answers reassembled and cached, cached answers replayed as streams
+- Per-key isolation, `Cache-Control: no-cache / no-store`, savings in usage reports and metrics
+- Grafana cache row: hit rate, money saved, lookups, similarity distribution, embedding latency
 
 ## M5 — Resilience and smart routing
 - Circuit breaker per provider, active health checks

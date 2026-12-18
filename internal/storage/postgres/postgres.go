@@ -22,6 +22,9 @@ import (
 //go:embed migrations/*.sql
 var migrationFS embed.FS
 
+// migrationLock serialises schema changes across instances starting together.
+const migrationLock = 0x5377_6974_6368 // "Switch"
+
 // DB is a PostgreSQL-backed store.
 type DB struct {
 	pool *pgxpool.Pool
@@ -66,8 +69,7 @@ func (db *DB) migrate(ctx context.Context) error {
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
-	const lockID = 0x5377_6974_6368 // "Switch"
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockID); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationLock); err != nil {
 		return fmt.Errorf("migrate: lock: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -194,7 +196,8 @@ func (db *DB) WriteEvents(ctx context.Context, events []usage.Event) error {
 	_, err := db.pool.CopyFrom(ctx,
 		pgx.Identifier{"usage_events"},
 		[]string{"key_id", "request_id", "model", "provider", "upstream_model", "status",
-			"prompt_tokens", "completion_tokens", "cost_micros", "latency_ms", "streamed", "created_at"},
+			"prompt_tokens", "completion_tokens", "cost_micros", "latency_ms", "streamed", "created_at",
+			"cache", "saved_micros"},
 		pgx.CopyFromSlice(len(events), func(i int) ([]any, error) {
 			e := events[i]
 			var keyID *string
@@ -203,7 +206,7 @@ func (db *DB) WriteEvents(ctx context.Context, events []usage.Event) error {
 			}
 			return []any{keyID, e.RequestID, e.Model, e.Provider, e.UpstreamModel, int32(e.Status),
 				int32(e.PromptTokens), int32(e.CompletionTokens), e.CostMicros, int32(e.Latency.Milliseconds()),
-				e.Streamed, e.CreatedAt}, nil
+				e.Streamed, e.CreatedAt, e.Cache, e.SavedMicros}, nil
 		}),
 	)
 	if err != nil {
@@ -219,10 +222,12 @@ func (db *DB) Summary(ctx context.Context, keyID string, since time.Time) (usage
 		SELECT count(*),
 		       COALESCE(sum(prompt_tokens), 0),
 		       COALESCE(sum(completion_tokens), 0),
-		       COALESCE(sum(cost_micros), 0)
+		       COALESCE(sum(cost_micros), 0),
+		       count(*) FILTER (WHERE cache <> ''),
+		       COALESCE(sum(saved_micros), 0)
 		FROM usage_events
 		WHERE key_id = $1 AND created_at >= $2`, keyID, since,
-	).Scan(&s.Requests, &s.PromptTokens, &s.CompletionTokens, &s.CostMicros)
+	).Scan(&s.Requests, &s.PromptTokens, &s.CompletionTokens, &s.CostMicros, &s.CacheHits, &s.SavedMicros)
 	if err != nil {
 		return usage.Summary{}, fmt.Errorf("usage summary: %w", err)
 	}

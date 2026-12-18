@@ -19,7 +19,8 @@ import (
 func openTestDB(t *testing.T) *DB {
 	t.Helper()
 	ctx := context.Background()
-	ctr, err := tcpostgres.Run(ctx, "postgres:17-alpine",
+	// The pgvector image is PostgreSQL 17 plus the vector extension.
+	ctr, err := tcpostgres.Run(ctx, "pgvector/pgvector:pg17",
 		tcpostgres.WithDatabase("switchyard"),
 		tcpostgres.WithUsername("test"),
 		tcpostgres.WithPassword("test"),
@@ -109,6 +110,8 @@ func TestUsageStore(t *testing.T) {
 		ev("key_1", since.Add(time.Hour), 200),
 		ev("key_1", since.Add(-time.Second), 999), // previous month
 		ev("", since, 999),                        // auth disabled: NULL key
+		{KeyID: "key_1", RequestID: "r", Model: "m", Provider: "p", UpstreamModel: "u", Status: 200,
+			PromptTokens: 2, CompletionTokens: 3, Cache: "semantic", SavedMicros: 150, CreatedAt: since},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +121,7 @@ func TestUsageStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sum != (usage.Summary{Requests: 2, PromptTokens: 4, CompletionTokens: 6, CostMicros: 300}) {
+	if sum != (usage.Summary{Requests: 3, PromptTokens: 6, CompletionTokens: 9, CostMicros: 300, CacheHits: 1, SavedMicros: 150}) {
 		t.Errorf("summary = %+v", sum)
 	}
 	if empty, _ := db.Summary(ctx, "nobody", since); empty != (usage.Summary{}) {

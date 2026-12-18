@@ -42,6 +42,11 @@ type Metrics struct {
 	tokens           *prometheus.CounterVec
 	cost             *prometheus.CounterVec
 	rejections       *prometheus.CounterVec
+	cacheLookups     *prometheus.CounterVec
+	cacheWrites      *prometheus.CounterVec
+	cacheSaved       *prometheus.CounterVec
+	cacheSimilarity  prometheus.Histogram
+	embedDuration    *prometheus.HistogramVec
 }
 
 // NewMetrics creates the metrics on their own registry, plus Go runtime,
@@ -94,6 +99,28 @@ func NewMetrics(version string) *Metrics {
 		Namespace: namespace, Name: "rejections_total",
 		Help: "Requests refused before routing: unauthorized, model_not_allowed, rate_limited, budget_exceeded.",
 	}, []string{"reason"})
+	m.cacheLookups = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace, Name: "cache_lookups_total",
+		Help: "Cache lookups by kind (exact, semantic) and result (hit, miss, error).",
+	}, []string{"kind", "result"})
+	m.cacheWrites = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace, Name: "cache_writes_total",
+		Help: "Cache writes by kind and result (ok, error, dropped).",
+	}, []string{"kind", "result"})
+	m.cacheSaved = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace, Name: "cache_saved_usd_total",
+		Help: "What requests served from the cache would have cost upstream.",
+	}, []string{"kind"})
+	m.cacheSimilarity = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace: namespace, Name: "cache_semantic_similarity",
+		Help:    "Cosine similarity of the nearest cached prompt, hit or not: use it to tune the threshold.",
+		Buckets: []float64{0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.92, 0.94, 0.96, 0.98, 0.99, 1},
+	})
+	m.embedDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: namespace, Name: "embedding_duration_seconds",
+		Help:    "Time to embed a prompt for the semantic cache, by outcome.",
+		Buckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5},
+	}, []string{"outcome"})
 	buildInfo := prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: namespace, Name: "build_info",
 		Help:        "Always 1; labels carry the build version.",
@@ -104,6 +131,7 @@ func NewMetrics(version string) *Metrics {
 	for _, c := range []prometheus.Collector{
 		m.httpRequests, m.httpDuration, m.httpInFlight, m.upstreamAttempts, m.upstreamDuration,
 		m.fallbacks, m.ttft, m.tokens, m.cost, m.rejections, buildInfo,
+		m.cacheLookups, m.cacheWrites, m.cacheSaved, m.cacheSimilarity, m.embedDuration,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	} {
@@ -180,6 +208,50 @@ func (m *Metrics) ObserveUsage(providerName, model string, prompt, completion in
 	if costMicros > 0 {
 		m.cost.WithLabelValues(providerName, model).Add(float64(costMicros) / 1e6)
 	}
+}
+
+// ObserveCacheLookup implements cache.Observer.
+func (m *Metrics) ObserveCacheLookup(kind, result string) {
+	if m == nil {
+		return
+	}
+	m.cacheLookups.WithLabelValues(kind, result).Inc()
+}
+
+// ObserveCacheWrite implements cache.Observer.
+func (m *Metrics) ObserveCacheWrite(kind, result string) {
+	if m == nil {
+		return
+	}
+	m.cacheWrites.WithLabelValues(kind, result).Inc()
+}
+
+// ObserveSemanticSimilarity implements cache.Observer.
+func (m *Metrics) ObserveSemanticSimilarity(similarity float64) {
+	if m == nil {
+		return
+	}
+	m.cacheSimilarity.Observe(similarity)
+}
+
+// ObserveEmbedding implements cache.Observer.
+func (m *Metrics) ObserveEmbedding(d time.Duration, err error) {
+	if m == nil {
+		return
+	}
+	outcome := "success"
+	if err != nil {
+		outcome = "error"
+	}
+	m.embedDuration.WithLabelValues(outcome).Observe(d.Seconds())
+}
+
+// ObserveCacheSaving records the upstream cost avoided by a cache hit.
+func (m *Metrics) ObserveCacheSaving(kind string, savedMicros int64) {
+	if m == nil || savedMicros <= 0 {
+		return
+	}
+	m.cacheSaved.WithLabelValues(kind).Add(float64(savedMicros) / 1e6)
 }
 
 // Rejection reasons.

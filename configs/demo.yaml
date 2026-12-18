@@ -13,6 +13,8 @@ providers:
     type: mock
     mock:
       latency: 40ms         # per chunk when streaming
+  - name: embedder          # only used for the semantic cache
+    type: mock
 
 models:
   - name: demo
@@ -22,3 +24,15 @@ models:
   - name: fast
     targets:
       - { provider: steady, model: mock-small }
+
+# In-memory caches: send the same request twice, or rephrase it slightly
+# ("Please explain ..."), and watch the X-Switchyard-Cache header.
+cache:
+  exact:
+    enabled: true
+    ttl: 10m
+  semantic:
+    enabled: true
+    ttl: 1h
+    threshold: 0.9            # the mock embedder is crude; real models use ~0.95
+    embedding: { provider: embedder }

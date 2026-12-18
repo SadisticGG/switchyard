@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/SadisticGG/switchyard/internal/api"
+	"github.com/SadisticGG/switchyard/internal/cache"
 	"github.com/SadisticGG/switchyard/internal/config"
 	"github.com/SadisticGG/switchyard/internal/keys"
 	"github.com/SadisticGG/switchyard/internal/limits"
@@ -29,11 +31,24 @@ type testEnv struct {
 	srv      *httptest.Server
 	usage    *usage.MemoryStore
 	recorder *usage.Recorder
+	cache    *cache.Cache
+	active   *sync.WaitGroup // requests still inside a handler
+}
+
+// settle waits for background cache writes.
+func (e *testEnv) settle(t *testing.T) {
+	t.Helper()
+	if err := e.cache.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // flush waits until all recorded events reached the usage store.
+// A client can see the end of a stream before the handler has returned and
+// recorded the request, so first wait for handlers to finish.
 func (e *testEnv) flush(t *testing.T) {
 	t.Helper()
+	e.active.Wait()
 	if err := e.recorder.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +56,7 @@ func (e *testEnv) flush(t *testing.T) {
 
 // newTestEnv wires the real router and mock providers:
 // "demo" tries a provider that always returns 503, then a healthy one.
-func newTestEnv(t *testing.T, auth bool) *testEnv {
+func newTestEnv(t *testing.T, auth bool, configure ...func(*Options)) *testEnv {
 	t.Helper()
 	providers := map[string]provider.Provider{
 		"flaky":  provider.NewMock("flaky", 0, http.StatusServiceUnavailable),
@@ -79,10 +94,19 @@ func newTestEnv(t *testing.T, auth bool) *testEnv {
 		opts.KeyStore = ks
 		opts.AdminToken = adminToken
 	}
-	srv := httptest.NewServer(New(opts))
+	for _, f := range configure {
+		f(&opts)
+	}
+	active := &sync.WaitGroup{}
+	h := New(opts)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		active.Add(1)
+		defer active.Done()
+		h.ServeHTTP(w, r)
+	}))
 	t.Cleanup(srv.Close)
 	t.Cleanup(func() { _ = recorder.Close(context.Background()) })
-	return &testEnv{srv: srv, usage: store, recorder: recorder}
+	return &testEnv{srv: srv, usage: store, recorder: recorder, cache: opts.Cache, active: active}
 }
 
 func do(t *testing.T, srv *httptest.Server, method, path, token, body string) *http.Response {

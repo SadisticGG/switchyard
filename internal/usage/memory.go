@@ -37,6 +37,10 @@ func (s *MemoryStore) Summary(_ context.Context, keyID string, since time.Time) 
 		sum.PromptTokens += int64(e.PromptTokens)
 		sum.CompletionTokens += int64(e.CompletionTokens)
 		sum.CostMicros += e.CostMicros
+		sum.SavedMicros += e.SavedMicros
+		if e.Cache != "" {
+			sum.CacheHits++
+		}
 	}
 	return sum, nil
 }

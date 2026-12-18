@@ -25,6 +25,7 @@ type Config struct {
 	Auth      Auth       `yaml:"auth"`
 	Storage   Storage    `yaml:"storage"`
 	Telemetry Telemetry  `yaml:"telemetry"`
+	Cache     Cache      `yaml:"cache"`
 	Providers []Provider `yaml:"providers"`
 	Models    []Model    `yaml:"models"`
 	Pricing   []Price    `yaml:"pricing"`
@@ -71,6 +72,45 @@ type Tracing struct {
 	Endpoint string `yaml:"endpoint"`
 	// SampleRatio is the share of new traces to keep, 0..1. Default 1.
 	SampleRatio *float64 `yaml:"sample_ratio"`
+}
+
+// Cache configures response caching.
+type Cache struct {
+	// Shared lets API keys reuse each other's cached answers. Off by default:
+	// a semantic hit returns an answer to someone else's (similar) question,
+	// which may contain that tenant's data.
+	Shared   bool          `yaml:"shared"`
+	Exact    ExactCache    `yaml:"exact"`
+	Semantic SemanticCache `yaml:"semantic"`
+}
+
+// ExactCache serves byte-identical requests from Redis (or memory).
+type ExactCache struct {
+	Enabled bool          `yaml:"enabled"`
+	TTL     time.Duration `yaml:"ttl"` // default 1h
+	// MaxEntries bounds the in-memory backend. Redis relies on its own eviction policy.
+	MaxEntries int `yaml:"max_entries"` // default 10000
+}
+
+// SemanticCache serves requests whose last user message is close in meaning
+// to a cached one and whose everything else (model, system prompt, history,
+// parameters) is identical.
+type SemanticCache struct {
+	Enabled bool          `yaml:"enabled"`
+	TTL     time.Duration `yaml:"ttl"` // default 24h
+	// Threshold is the minimum cosine similarity for a hit, (0, 1]. Default 0.95.
+	Threshold float64   `yaml:"threshold"`
+	Embedding Embedding `yaml:"embedding"`
+}
+
+// Embedding selects the embedding model used by the semantic cache.
+type Embedding struct {
+	// Provider names an openai (any OpenAI-compatible /embeddings API) or mock provider.
+	Provider string `yaml:"provider"`
+	Model    string `yaml:"model"`
+	// Dimensions of the model's vectors, e.g. 1536 for text-embedding-3-small.
+	// Defaults to 256 for the mock provider.
+	Dimensions int `yaml:"dimensions"`
 }
 
 // Price is a model's price in USD per million tokens.
@@ -194,6 +234,18 @@ func (c *Config) applyDefaults() {
 		one := 1.0
 		c.Telemetry.Tracing.SampleRatio = &one
 	}
+	if c.Cache.Exact.TTL == 0 {
+		c.Cache.Exact.TTL = time.Hour
+	}
+	if c.Cache.Exact.MaxEntries == 0 {
+		c.Cache.Exact.MaxEntries = 10_000
+	}
+	if c.Cache.Semantic.TTL == 0 {
+		c.Cache.Semantic.TTL = 24 * time.Hour
+	}
+	if c.Cache.Semantic.Threshold == 0 {
+		c.Cache.Semantic.Threshold = 0.95
+	}
 	for i := range c.Providers {
 		p := &c.Providers[i]
 		if p.Timeout == 0 {
@@ -272,6 +324,8 @@ func (c *Config) validate() error {
 		errs = append(errs, fmt.Errorf("telemetry.tracing.sample_ratio must be between 0 and 1, got %v", r))
 	}
 
+	errs = append(errs, c.validateCache()...)
+
 	prices := make(map[string]bool, len(c.Pricing))
 	for i, p := range c.Pricing {
 		id := p.Provider + "/" + p.Model
@@ -288,4 +342,41 @@ func (c *Config) validate() error {
 		prices[id] = true
 	}
 	return errors.Join(errs...)
+}
+
+func (c *Config) validateCache() []error {
+	var errs []error
+	if c.Cache.Exact.TTL < 0 || c.Cache.Semantic.TTL < 0 {
+		errs = append(errs, errors.New("cache: ttl must not be negative"))
+	}
+	if c.Cache.Exact.MaxEntries < 0 {
+		errs = append(errs, errors.New("cache.exact.max_entries must not be negative"))
+	}
+	sc := &c.Cache.Semantic
+	if !sc.Enabled {
+		return errs
+	}
+	if sc.Threshold <= 0 || sc.Threshold > 1 {
+		errs = append(errs, fmt.Errorf("cache.semantic.threshold must be in (0, 1], got %v", sc.Threshold))
+	}
+	var p *Provider
+	for i := range c.Providers {
+		if c.Providers[i].Name == sc.Embedding.Provider {
+			p = &c.Providers[i]
+		}
+	}
+	switch {
+	case p == nil:
+		errs = append(errs, fmt.Errorf("cache.semantic.embedding.provider: unknown provider %q", sc.Embedding.Provider))
+	case p.Type == TypeAnthropic:
+		errs = append(errs, fmt.Errorf("cache.semantic.embedding.provider %q: anthropic has no embeddings API, use an openai or mock provider", p.Name))
+	case p.Type == TypeMock && sc.Embedding.Dimensions == 0:
+		sc.Embedding.Dimensions = 256
+	case p.Type == TypeOpenAI && sc.Embedding.Model == "":
+		errs = append(errs, errors.New("cache.semantic.embedding.model is required"))
+	}
+	if sc.Embedding.Dimensions <= 0 || sc.Embedding.Dimensions > 16000 {
+		errs = append(errs, fmt.Errorf("cache.semantic.embedding.dimensions must be in 1..16000, got %d", sc.Embedding.Dimensions))
+	}
+	return errs
 }
