@@ -6,7 +6,14 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
+	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/SadisticGG/switchyard/internal/api"
 	"github.com/SadisticGG/switchyard/internal/config"
@@ -129,5 +136,64 @@ func TestResolve(t *testing.T) {
 	}
 	if got := r.Models(); len(got) != 1 || got[0] != "alias" {
 		t.Errorf("Models() = %v", got)
+	}
+}
+
+// recordingObserver captures routing events.
+type recordingObserver struct {
+	attempts  []string // provider:outcome
+	fallbacks []string // model<-provider
+}
+
+func (o *recordingObserver) ObserveAttempt(p string, _ time.Duration, err error) {
+	outcome := "ok"
+	if err != nil {
+		outcome = "err"
+	}
+	o.attempts = append(o.attempts, p+":"+outcome)
+}
+
+func (o *recordingObserver) ObserveFallback(model, from string) {
+	o.fallbacks = append(o.fallbacks, model+"<-"+from)
+}
+
+func TestObserverAndSpans(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+
+	a := &fakeProvider{name: "a", err: &provider.Error{Provider: "a", StatusCode: 503}}
+	b := &fakeProvider{name: "b"}
+	obs := &recordingObserver{}
+	r := newRouter(t, a, b).WithObserver(obs)
+
+	if _, _, err := r.Complete(context.Background(), req("alias")); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(obs.attempts, ","); got != "a:err,b:ok" {
+		t.Errorf("attempts = %s", got)
+	}
+	if got := strings.Join(obs.fallbacks, ","); got != "alias<-a" {
+		t.Errorf("fallbacks = %s", got)
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 2 {
+		t.Fatalf("spans = %d, want one per attempt", len(spans))
+	}
+	if spans[0].Name != "chat a-model" || spans[0].Status.Code != codes.Error {
+		t.Errorf("failed attempt span = %s %v", spans[0].Name, spans[0].Status)
+	}
+	if spans[1].Name != "chat b-model" || spans[1].Status.Code == codes.Error {
+		t.Errorf("successful attempt span = %s %v", spans[1].Name, spans[1].Status)
+	}
+	attrs := map[string]string{}
+	for _, kv := range spans[1].Attributes {
+		attrs[string(kv.Key)] = kv.Value.Emit()
+	}
+	if attrs["gen_ai.provider.name"] != "b" || attrs["switchyard.model_alias"] != "alias" || attrs["switchyard.attempt"] != "2" {
+		t.Errorf("span attributes = %v", attrs)
 	}
 }

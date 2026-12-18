@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/SadisticGG/switchyard/internal/limits"
 	"github.com/SadisticGG/switchyard/internal/provider"
 	"github.com/SadisticGG/switchyard/internal/router"
+	"github.com/SadisticGG/switchyard/internal/telemetry"
 	"github.com/SadisticGG/switchyard/internal/usage"
 )
 
@@ -396,5 +398,83 @@ func TestBudget(t *testing.T) {
 	u := decode[usageView](t, do(t, env.srv, http.MethodGet, "/admin/keys/"+id+"/usage", adminToken, ""))
 	if u.Requests != 2 || u.CostUSD != 10 || u.MonthlyBudgetUSD == nil || *u.MonthlyBudgetUSD != 8 {
 		t.Errorf("usage = %+v", u)
+	}
+}
+
+func TestMetricsEndpoint(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	metrics := telemetry.NewMetrics("test")
+	rt, err := router.New([]config.Model{{Name: "demo", Targets: []config.Target{
+		{Provider: "flaky", Model: "big"}, {Provider: "steady", Model: "small"},
+	}}}, map[string]provider.Provider{
+		"flaky":  provider.NewMock("flaky", 0, http.StatusServiceUnavailable),
+		"steady": provider.NewMock("steady", 0, 0),
+	}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.WithObserver(metrics)
+	ks := keys.NewMemoryStore()
+	srv := httptest.NewServer(New(Options{
+		Router: rt, Logger: logger, Metrics: metrics,
+		Keys: keys.NewCache(ks, time.Minute), KeyStore: ks, AdminToken: adminToken,
+		Pricing: usage.NewPricing([]config.Price{{Provider: "steady", Model: "small", Input: 1e6, Output: 1e6}}),
+	}))
+	t.Cleanup(srv.Close)
+	env := &testEnv{srv: srv}
+	_, secret := createKey(t, env, `{"name":"m"}`)
+
+	chat(t, srv, secret, hello)
+	chat(t, srv, secret, `{"model":"demo","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	chat(t, srv, "", hello) // rejected: no key
+
+	resp := do(t, srv, http.MethodGet, "/metrics", "", "")
+	b, _ := io.ReadAll(resp.Body)
+	body := string(b)
+	for _, want := range []string{
+		`switchyard_http_requests_total{route="POST /v1/chat/completions",status="200"} 2`,
+		`switchyard_http_requests_total{route="POST /v1/chat/completions",status="401"} 1`,
+		`switchyard_upstream_attempts_total{outcome="retryable_error",provider="flaky"} 2`,
+		`switchyard_fallbacks_total{from_provider="flaky",model="demo"} 2`,
+		`switchyard_time_to_first_token_seconds_count{provider="steady"} 1`,
+		`switchyard_tokens_total{model="small",provider="steady",type="completion"} 8`,
+		`switchyard_cost_usd_total{model="small",provider="steady"} 10`,
+		`switchyard_rejections_total{reason="unauthorized"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics are missing %q", want)
+		}
+	}
+}
+
+func TestReadiness(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rt, _ := router.New(nil, nil, logger)
+	healthy := func(context.Context) error { return nil }
+	broken := func(context.Context) error { return errors.New("connection refused") }
+
+	for _, tt := range []struct {
+		name   string
+		checks map[string]func(context.Context) error
+		status int
+	}{
+		{"no dependencies", nil, http.StatusOK},
+		{"all healthy", map[string]func(context.Context) error{"postgres": healthy, "redis": healthy}, http.StatusOK},
+		{"redis down", map[string]func(context.Context) error{"postgres": healthy, "redis": broken}, http.StatusServiceUnavailable},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(New(Options{Router: rt, Logger: logger, ReadyChecks: tt.checks}))
+			defer srv.Close()
+			resp := do(t, srv, http.MethodGet, "/readyz", "", "")
+			if resp.StatusCode != tt.status {
+				t.Errorf("status = %d, want %d", resp.StatusCode, tt.status)
+			}
+			got := decode[struct {
+				Checks map[string]string `json:"checks"`
+			}](t, resp)
+			if tt.status != http.StatusOK && got.Checks["redis"] != "connection refused" {
+				t.Errorf("checks = %v", got.Checks)
+			}
+		})
 	}
 }

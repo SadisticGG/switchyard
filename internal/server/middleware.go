@@ -8,6 +8,10 @@ import (
 	"net/http"
 	"runtime/debug"
 	"time"
+
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/SadisticGG/switchyard/internal/telemetry"
 )
 
 // HeaderRequestID carries the request ID in both directions.
@@ -75,21 +79,37 @@ func (s *statusRecorder) Write(b []byte) (int, error) {
 
 func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
-func logRequests(logger *slog.Logger, next http.Handler) http.Handler {
+// observe writes the access log and HTTP metrics for every request.
+func observe(logger *slog.Logger, metrics *telemetry.Metrics, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		done := metrics.TrackInFlight()
 		rec := &statusRecorder{ResponseWriter: w}
 		next.ServeHTTP(rec, r)
+		done()
 		if rec.status == 0 {
 			rec.status = http.StatusOK
 		}
+		elapsed := time.Since(start)
+
+		// ServeMux stores the matched pattern on the request, e.g.
+		// "POST /v1/chat/completions": a bounded label, unlike raw paths.
+		route := r.Pattern
+		if route == "" {
+			route = "unmatched"
+		}
+		metrics.ObserveHTTP(route, rec.status, elapsed)
+
 		attrs := []any{
 			"request_id", RequestIDFrom(r.Context()),
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", rec.status,
 			"bytes", rec.bytes,
-			"duration_ms", time.Since(start).Milliseconds(),
+			"duration_ms", elapsed.Milliseconds(),
+		}
+		if sc := trace.SpanContextFromContext(r.Context()); sc.HasTraceID() {
+			attrs = append(attrs, "trace_id", sc.TraceID().String())
 		}
 		if p := rec.Header().Get(HeaderProvider); p != "" {
 			attrs = append(attrs, "provider", p)

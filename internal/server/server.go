@@ -13,11 +13,14 @@ import (
 	"strconv"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
 	"github.com/SadisticGG/switchyard/internal/api"
 	"github.com/SadisticGG/switchyard/internal/keys"
 	"github.com/SadisticGG/switchyard/internal/limits"
 	"github.com/SadisticGG/switchyard/internal/provider"
 	"github.com/SadisticGG/switchyard/internal/router"
+	"github.com/SadisticGG/switchyard/internal/telemetry"
 	"github.com/SadisticGG/switchyard/internal/usage"
 )
 
@@ -49,6 +52,12 @@ type Options struct {
 	Recorder *usage.Recorder // write side; nil disables usage recording
 	Pricing  usage.Pricing
 
+	// Metrics is optional; when set it is served at MetricsPath (default /metrics).
+	Metrics     *telemetry.Metrics
+	MetricsPath string
+	// ReadyChecks back GET /readyz, e.g. {"postgres": db.Ping}.
+	ReadyChecks map[string]func(context.Context) error
+
 	Now func() time.Time
 }
 
@@ -62,6 +71,9 @@ func New(o Options) http.Handler {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
+	if o.MetricsPath == "" {
+		o.MetricsPath = "/metrics"
+	}
 	s := &Server{Options: o}
 
 	mux := http.NewServeMux()
@@ -71,11 +83,41 @@ func New(o Options) http.Handler {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = io.WriteString(w, "ok")
 	})
+	mux.HandleFunc("GET /readyz", s.handleReady)
+	if o.Metrics != nil {
+		mux.Handle("GET "+o.MetricsPath, o.Metrics.Handler())
+	}
 	if o.KeyStore != nil && o.AdminToken != "" {
 		s.registerAdmin(mux)
 	}
 
-	return requestID(logRequests(o.Logger, recoverPanics(o.Logger, mux)))
+	h := requestID(observe(o.Logger, o.Metrics, recoverPanics(o.Logger, mux)))
+	// Outermost: the server span covers everything and continues incoming traces.
+	return otelhttp.NewHandler(h, "switchyard",
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+			return r.Method + " " + r.URL.Path
+		}),
+		otelhttp.WithFilter(func(r *http.Request) bool { // don't trace scrapes and probes
+			return r.URL.Path != o.MetricsPath && r.URL.Path != "/healthz" && r.URL.Path != "/readyz"
+		}),
+	)
+}
+
+// handleReady reports whether dependencies answer. Liveness (/healthz) only
+// says the process runs; readiness tells a load balancer to send traffic.
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+
+	status, checks := http.StatusOK, map[string]string{}
+	for name, check := range s.ReadyChecks {
+		if err := check(ctx); err != nil {
+			status, checks[name] = http.StatusServiceUnavailable, err.Error()
+			continue
+		}
+		checks[name] = "ok"
+	}
+	writeJSON(w, status, map[string]any{"ready": status == http.StatusOK, "checks": checks})
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -138,6 +180,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) enforceLimits(w http.ResponseWriter, r *http.Request, key *keys.Key, req *api.ChatRequest) bool {
 	ctx := r.Context()
 	if !key.Allows(req.Model) {
+		s.Metrics.ObserveRejection(telemetry.RejectModelNotAllowed)
 		writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed",
 			fmt.Sprintf("this API key may not use model %q", req.Model))
 		return false
@@ -149,6 +192,7 @@ func (s *Server) enforceLimits(w http.ResponseWriter, r *http.Request, key *keys
 		case err != nil:
 			s.Logger.ErrorContext(ctx, "rate limiter unavailable, allowing request", "key_id", key.ID, "error", err)
 		case !d.Allowed:
+			s.Metrics.ObserveRejection(telemetry.RejectRateLimited)
 			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(d.RetryAfter.Seconds()))))
 			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded",
 				fmt.Sprintf("rate limit of %d requests per minute exceeded", *key.RPMLimit))
@@ -165,6 +209,7 @@ func (s *Server) enforceLimits(w http.ResponseWriter, r *http.Request, key *keys
 		case err != nil:
 			s.Logger.ErrorContext(ctx, "budget check unavailable, allowing request", "key_id", key.ID, "error", err)
 		case spent >= *key.MonthlyBudgetMicros:
+			s.Metrics.ObserveRejection(telemetry.RejectBudgetExceeded)
 			writeError(w, http.StatusTooManyRequests, "insufficient_quota", "budget_exceeded",
 				fmt.Sprintf("monthly budget of $%.2f is exhausted", usage.MicrosToUSD(*key.MonthlyBudgetMicros)))
 			return false
@@ -195,8 +240,13 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 	status := http.StatusOK
 	defer func() { s.record(ctx, rec, target, status, stream.Usage()) }()
 
+	first := true
 	for {
 		chunk, err := stream.Recv()
+		if err == nil && first {
+			first = false
+			s.Metrics.ObserveTimeToFirstToken(target.Provider.Name(), s.Now().Sub(rec.start))
+		}
 		if errors.Is(err, io.EOF) {
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 			_ = rc.Flush()
@@ -257,6 +307,7 @@ func (s *Server) record(ctx context.Context, p pending, t router.Target, status 
 			s.Logger.DebugContext(ctx, "no price configured", "provider", ev.Provider, "model", ev.UpstreamModel)
 		}
 		ev.CostMicros = cost
+		s.Metrics.ObserveUsage(ev.Provider, ev.UpstreamModel, ev.PromptTokens, ev.CompletionTokens, cost)
 	}
 	if p.key != nil {
 		ev.KeyID = p.key.ID

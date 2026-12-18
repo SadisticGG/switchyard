@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"net/http"
 	"strings"
 	"time"
 
@@ -16,7 +18,23 @@ import (
 type Mock struct {
 	name       string
 	latency    time.Duration
+	jitter     time.Duration
 	failStatus int
+	failRate   float64
+}
+
+// WithChaos adds a random extra delay in [0, jitter) to every wait and makes
+// a share failRate (0..1) of requests fail with 503. It returns p.
+func (p *Mock) WithChaos(jitter time.Duration, failRate float64) *Mock {
+	p.jitter, p.failRate = jitter, failRate
+	return p
+}
+
+func (p *Mock) delay() time.Duration {
+	if p.jitter <= 0 {
+		return p.latency
+	}
+	return p.latency + rand.N(p.jitter)
 }
 
 // NewMock returns a mock provider. If failStatus is non-zero every request
@@ -33,7 +51,7 @@ func (p *Mock) Complete(ctx context.Context, req *api.ChatRequest, model string)
 	if err := p.fail(); err != nil {
 		return nil, err
 	}
-	if err := sleep(ctx, p.latency); err != nil {
+	if err := sleep(ctx, p.delay()); err != nil {
 		return nil, &Error{Provider: p.name, Err: err}
 	}
 	reply := p.reply(req)
@@ -89,14 +107,17 @@ func (p *Mock) Stream(ctx context.Context, req *api.ChatRequest, model string) (
 	}
 	chunks = append(chunks, chunk(api.Delta{}, &stop, final))
 
-	return &mockStream{ctx: ctx, provider: p.name, latency: p.latency, chunks: chunks, usage: usage}, nil
+	return &mockStream{ctx: ctx, provider: p.name, delay: p.delay, chunks: chunks, usage: usage}, nil
 }
 
 func (p *Mock) fail() error {
-	if p.failStatus == 0 {
-		return nil
+	switch {
+	case p.failStatus != 0:
+		return &Error{Provider: p.name, StatusCode: p.failStatus, Message: "simulated failure"}
+	case p.failRate > 0 && rand.Float64() < p.failRate:
+		return &Error{Provider: p.name, StatusCode: http.StatusServiceUnavailable, Message: "simulated random failure"}
 	}
-	return &Error{Provider: p.name, StatusCode: p.failStatus, Message: "simulated failure"}
+	return nil
 }
 
 func (p *Mock) reply(req *api.ChatRequest) string {
@@ -121,7 +142,7 @@ func countWords(req *api.ChatRequest) int {
 type mockStream struct {
 	ctx      context.Context
 	provider string
-	latency  time.Duration
+	delay    func() time.Duration
 	chunks   [][]byte
 	usage    *api.Usage
 }
@@ -132,7 +153,7 @@ func (s *mockStream) Recv() ([]byte, error) {
 	if len(s.chunks) == 0 {
 		return nil, io.EOF
 	}
-	if err := sleep(s.ctx, s.latency); err != nil {
+	if err := sleep(s.ctx, s.delay()); err != nil {
 		return nil, &Error{Provider: s.provider, Err: err}
 	}
 	c := s.chunks[0]

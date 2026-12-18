@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/SadisticGG/switchyard/internal/keys"
+	"github.com/SadisticGG/switchyard/internal/telemetry"
 )
 
 type keyCtxKey struct{}
@@ -32,6 +33,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		secret, ok := bearerToken(r)
 		if !ok {
+			s.Metrics.ObserveRejection(telemetry.RejectUnauthorized)
 			writeError(w, http.StatusUnauthorized, "authentication_error", "missing_api_key",
 				"missing API key: send it as 'Authorization: Bearer <key>'")
 			return
@@ -39,6 +41,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 		key, err := s.Keys.Lookup(r.Context(), secret)
 		switch {
 		case errors.Is(err, keys.ErrNotFound):
+			s.Metrics.ObserveRejection(telemetry.RejectUnauthorized)
 			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "invalid API key")
 			return
 		case err != nil:
@@ -47,6 +50,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			writeError(w, http.StatusServiceUnavailable, "server_error", "", "authentication temporarily unavailable")
 			return
 		case !key.Active():
+			s.Metrics.ObserveRejection(telemetry.RejectUnauthorized)
 			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "API key has been revoked")
 			return
 		}
