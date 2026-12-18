@@ -64,7 +64,8 @@ type Options struct {
 	// CacheShared lets keys share cached answers instead of one cache per key.
 	CacheShared bool
 
-	// Metrics is optional; when set it is served at MetricsPath (default /metrics).
+	// Metrics is optional. It is served here only if MetricsPath is set: the
+	// numbers are not for clients, so they normally get their own listener.
 	Metrics     *telemetry.Metrics
 	MetricsPath string
 	// ReadyChecks back GET /readyz, e.g. {"postgres": db.Ping}.
@@ -83,9 +84,6 @@ func New(o Options) http.Handler {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	if o.MetricsPath == "" {
-		o.MetricsPath = "/metrics"
-	}
 	s := &Server{Options: o}
 
 	mux := http.NewServeMux()
@@ -96,7 +94,7 @@ func New(o Options) http.Handler {
 		_, _ = io.WriteString(w, "ok")
 	})
 	mux.HandleFunc("GET /readyz", s.handleReady)
-	if o.Metrics != nil {
+	if o.Metrics != nil && o.MetricsPath != "" {
 		mux.Handle("GET "+o.MetricsPath, o.Metrics.Handler())
 	}
 	if o.KeyStore != nil && o.AdminToken != "" {
@@ -124,7 +122,9 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	status, checks := http.StatusOK, map[string]string{}
 	for name, check := range s.ReadyChecks {
 		if err := check(ctx); err != nil {
-			status, checks[name] = http.StatusServiceUnavailable, err.Error()
+			// The endpoint is public: addresses and driver errors go to the log.
+			s.Logger.WarnContext(r.Context(), "readiness check failed", "check", name, "error", err)
+			status, checks[name] = http.StatusServiceUnavailable, "unavailable"
 			continue
 		}
 		checks[name] = "ok"
@@ -378,7 +378,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *api.ChatReq
 			status = http.StatusBadGateway
 			s.Logger.ErrorContext(ctx, "stream interrupted", "provider", target.Provider.Name(), "error", err)
 			payload, _ := json.Marshal(api.ErrorResponse{Error: api.ErrorBody{
-				Message: err.Error(), Type: "upstream_error",
+				Message: clientMessage(err), Type: "upstream_error",
 			}})
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
 			_ = rc.Flush()
@@ -466,13 +466,33 @@ func (s *Server) writeRouteError(w http.ResponseWriter, r *http.Request, err err
 			status = http.StatusBadGateway
 		}
 		s.Logger.WarnContext(r.Context(), "request failed", "error", err)
-		writeError(w, status, "upstream_error", "", err.Error())
+		writeError(w, status, "upstream_error", "", clientMessage(err))
 		return status
 	}
 
 	s.Logger.ErrorContext(r.Context(), "unexpected error", "error", err)
 	writeError(w, http.StatusInternalServerError, "server_error", "", "internal error")
 	return http.StatusInternalServerError
+}
+
+// clientMessage says what a client may know about an upstream failure. Its own
+// mistakes (4xx) are passed on; network errors, rejected credentials and 5xx
+// bodies can name internal hosts or parts of a key and stay in the log.
+func clientMessage(err error) string {
+	var pe *provider.Error
+	if !errors.As(err, &pe) {
+		return "upstream error"
+	}
+	switch code := pe.StatusCode; {
+	case code == http.StatusUnauthorized, code == http.StatusForbidden:
+		return pe.Provider + ": the provider rejected the gateway's credentials"
+	case code >= 400 && code < 500:
+		return pe.Error()
+	case code != 0:
+		return fmt.Sprintf("%s: status %d", pe.Provider, code)
+	default:
+		return pe.Provider + ": provider unavailable"
+	}
 }
 
 // recordHit queues the usage event of a request served from the cache.

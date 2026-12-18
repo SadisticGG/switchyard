@@ -443,7 +443,7 @@ func TestMetricsEndpoint(t *testing.T) {
 	rt.WithObserver(metrics)
 	ks := keys.NewMemoryStore()
 	srv := httptest.NewServer(New(Options{
-		Router: rt, Logger: logger, Metrics: metrics,
+		Router: rt, Logger: logger, Metrics: metrics, MetricsPath: "/metrics",
 		Keys: keys.NewCache(ks, time.Minute), KeyStore: ks, AdminToken: adminToken,
 		Pricing: usage.NewPricing([]config.Price{{Provider: "steady", Model: "small", Input: 1e6, Output: 1e6}}),
 	}))
@@ -499,7 +499,7 @@ func TestReadiness(t *testing.T) {
 			got := decode[struct {
 				Checks map[string]string `json:"checks"`
 			}](t, resp)
-			if tt.status != http.StatusOK && got.Checks["redis"] != "connection refused" {
+			if tt.status != http.StatusOK && got.Checks["redis"] != "unavailable" {
 				t.Errorf("checks = %v", got.Checks)
 			}
 		})

@@ -13,6 +13,11 @@ spec:
     - name: http
       port: {{ .Values.service.port }}
       targetPort: http
+    {{- if ne (include "switchyard.metricsPort" .) "8080" }}
+    - name: metrics
+      port: {{ include "switchyard.metricsPort" . }}
+      targetPort: metrics
+    {{- end }}
 {{- if .Values.console.enabled }}
 ---
 apiVersion: v1

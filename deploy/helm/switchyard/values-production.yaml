@@ -11,6 +11,7 @@ config:
     redis_addr: redis-master.data.svc:6379
     redis_password_env: REDIS_PASSWORD
   telemetry:
+    metrics_addr: ":9464"    # own port, never on the Ingress
     metrics_path: /metrics
     tracing: { enabled: true, endpoint: http://otel-collector.observability.svc:4318, sample_ratio: 0.1 }
   cache:

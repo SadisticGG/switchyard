@@ -10,7 +10,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}"
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/switchyard /switchyard
 COPY configs/ /configs/
-EXPOSE 8080
+EXPOSE 8080 9464
 USER nonroot:nonroot
 ENTRYPOINT ["/switchyard"]
 CMD ["-config", "/configs/demo.yaml"]

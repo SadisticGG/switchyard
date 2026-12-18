@@ -126,13 +126,16 @@ func run() error {
 		CacheShared: cfg.Cache.Shared,
 		Pricing:     usage.NewPricing(cfg.Pricing),
 		Metrics:     metrics,
-		MetricsPath: cfg.Telemetry.MetricsPath,
 		ReadyChecks: st.readyChecks,
+	}
+	if cfg.Telemetry.MetricsAddr == cfg.Server.Addr {
+		opts.MetricsPath = cfg.Telemetry.MetricsPath
 	}
 	if cfg.Auth.Enabled {
 		opts.Keys = keys.NewCache(st.keys, cfg.Auth.KeyCacheTTL)
 		opts.KeyStore = st.keys
 		opts.AdminToken = cfg.Auth.AdminToken
+		warnUnpriced(cfg, logger)
 		if opts.AdminToken == "" {
 			logger.Warn("admin API disabled: admin token is empty", "env", cfg.Auth.AdminTokenEnv)
 		}
@@ -151,7 +154,19 @@ func run() error {
 		go serveDebug(cfg.Server.DebugAddr, logger)
 	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
+	if cfg.Telemetry.MetricsAddr != cfg.Server.Addr {
+		mux := http.NewServeMux()
+		mux.Handle("GET "+cfg.Telemetry.MetricsPath, metrics.Handler())
+		msrv := &http.Server{Addr: cfg.Telemetry.MetricsAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+		defer func() { _ = msrv.Close() }() // last, so the shutdown can still be scraped
+		go func() {
+			if err := msrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("metrics listener: %w", err)
+			}
+		}()
+		logger.Info("metrics listening", "addr", cfg.Telemetry.MetricsAddr, "path", cfg.Telemetry.MetricsPath)
+	}
 	go func() {
 		logger.Info("switchyard listening", "version", version, "addr", cfg.Server.Addr, "models", rt.Models(), "auth", cfg.Auth.Enabled)
 		errCh <- srv.ListenAndServe()
@@ -206,6 +221,26 @@ func buildRouter(cfg *config.Config, logger *slog.Logger) (*router.Router, error
 	}
 	return router.New(cfg.Models, providers, logger,
 		router.WithProviderConfig(cfg.Providers), router.WithDirectModels(priced))
+}
+
+// warnUnpriced points out models whose requests cost nothing as far as the
+// gateway knows, so that budgets do not limit them.
+func warnUnpriced(cfg *config.Config, logger *slog.Logger) {
+	prices := usage.NewPricing(cfg.Pricing)
+	mocks := map[string]bool{}
+	for _, p := range cfg.Providers {
+		mocks[p.Name] = p.Type == config.TypeMock
+	}
+	seen := map[string]bool{}
+	for _, m := range cfg.Models {
+		for _, t := range m.Targets {
+			id := t.Provider + "/" + t.Model
+			if _, ok := prices[id]; !ok && !mocks[t.Provider] && !seen[id] {
+				seen[id] = true
+				logger.Warn("no price configured: budgets do not limit this model", "model", id)
+			}
+		}
+	}
 }
 
 // storage bundles the backends picked by config: PostgreSQL and Redis when

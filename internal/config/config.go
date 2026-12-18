@@ -69,7 +69,11 @@ type Storage struct {
 
 // Telemetry configures metrics and tracing.
 type Telemetry struct {
-	// MetricsPath serves Prometheus metrics on the main listener. Default /metrics.
+	// MetricsAddr is the listener for Prometheus metrics. Default :9464. They
+	// show models, traffic and spend, so they are kept off the public port;
+	// set it to the same value as server.addr to serve them there anyway.
+	MetricsAddr string `yaml:"metrics_addr"`
+	// MetricsPath is their path on that listener. Default /metrics.
 	MetricsPath string  `yaml:"metrics_path"`
 	Tracing     Tracing `yaml:"tracing"`
 }
@@ -156,7 +160,7 @@ type Provider struct {
 	DefaultMaxTokens int `yaml:"default_max_tokens"`
 	// DisableStreamUsage stops the gateway from asking OpenAI-compatible
 	// providers for usage in streams (for upstreams that reject stream_options).
-	// Streamed requests to such providers are then not billed.
+	// Streamed requests to such providers are then billed by estimate.
 	DisableStreamUsage bool `yaml:"disable_stream_usage"`
 	// Mock configures the mock provider.
 	Mock MockOptions `yaml:"mock"`
@@ -265,10 +269,19 @@ func Parse(data []byte) (*Config, error) {
 		cfg.Providers[i].APIKey = getenv(cfg.Providers[i].APIKeyEnv)
 	}
 	cfg.Auth.AdminToken = getenv(cfg.Auth.AdminTokenEnv)
+	if n := len(cfg.Auth.AdminToken); n > 0 && n < minAdminToken {
+		return nil, fmt.Errorf("invalid config: %s must be at least %d characters, for example the output of: openssl rand -hex 32",
+			cfg.Auth.AdminTokenEnv, minAdminToken)
+	}
 	cfg.Storage.PostgresDSN = getenv(cfg.Storage.PostgresDSNEnv)
 	cfg.Storage.RedisPassword = getenv(cfg.Storage.RedisPasswordEnv)
 	return &cfg, nil
 }
+
+// minAdminToken keeps the admin token out of guessing range. Its strength is
+// the protection: locking out an address after failed attempts would let
+// anyone lock the console out, since all its users share one address.
+const minAdminToken = 16
 
 func getenv(name string) string {
 	if name == "" {
@@ -289,6 +302,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Auth.KeyCacheTTL == 0 {
 		c.Auth.KeyCacheTTL = 30 * time.Second
+	}
+	if c.Telemetry.MetricsAddr == "" {
+		c.Telemetry.MetricsAddr = ":9464"
 	}
 	if c.Telemetry.MetricsPath == "" {
 		c.Telemetry.MetricsPath = "/metrics"

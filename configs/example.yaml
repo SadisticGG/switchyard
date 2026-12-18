@@ -7,6 +7,10 @@ server:
   shutdown_timeout: 15s
   # debug_addr: "localhost:6060"   # Go profiler (pprof) on its own listener; keep it private
 
+# Metrics show models, traffic and spend, so they have their own listener.
+telemetry:
+  metrics_addr: ":9464"
+
 providers:
   - name: openai
     type: openai
